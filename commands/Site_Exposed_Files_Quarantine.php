@@ -238,8 +238,10 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 		}
 
 		foreach ( $rows as $row ) {
-			// A scan export made with --all also lists files the scan found were not served; those stay.
-			if ( \in_array( \strtolower( $row['public'] ?? '' ), array( 'no', 'skipped' ), true ) ) {
+			// A scan export made with --all also lists files the scan found were not served; those stay. Harmless
+			// files are exported as `skipped`, since they're never checked, so they stay unless asked for.
+			$public = \strtolower( $row['public'] ?? '' );
+			if ( 'no' === $public || ( 'skipped' === $public && ! \in_array( 'harmless', $this->risks, true ) ) ) {
 				continue;
 			}
 			$risk = \strtolower( $row['risk'] ?? $row['priority'] ?? '' );
