@@ -99,6 +99,14 @@ final class Exposed_Files {
 	private const PRUNED_DIRECTORIES = array( 'node_modules', 'vendor', '.git', '__wp__' );
 
 	/**
+	 * Page caches, never descended into either. They hold thousands of compressed pages that would use up
+	 * the listing cap before a real dump was reached.
+	 *
+	 * @var string[]
+	 */
+	private const PRUNED_PATHS = array( './wp-content/cache', './wp-content/boost-cache', './wp-content/et-cache', './wp-content/litespeed' );
+
+	/**
 	 * Files that are public by design or hold nothing private, with the reason.
 	 *
 	 * @var array<string, string>
@@ -197,7 +205,13 @@ SH;
 		return \strtr(
 			$script,
 			array(
-				'{PRUNE}' => \implode( ' -o ', \array_map( static fn( string $name ) => '-name ' . \escapeshellarg( $name ), self::PRUNED_DIRECTORIES ) ),
+				'{PRUNE}' => \implode(
+					' -o ',
+					\array_merge(
+						\array_map( static fn( string $name ) => '-name ' . \escapeshellarg( $name ), self::PRUNED_DIRECTORIES ),
+						\array_map( static fn( string $path ) => '-path ' . \escapeshellarg( $path ), self::PRUNED_PATHS )
+					)
+				),
 				'{NAMES}' => \implode( ' -o ', \array_map( static fn( string $name ) => '-iname ' . \escapeshellarg( $name ), self::NAME_PATTERNS ) ),
 				'{MAX}'   => (string) self::MAX_FILES,
 			)
@@ -348,6 +362,10 @@ SH;
 				\CURLOPT_TIMEOUT        => 20,
 				\CURLOPT_USERAGENT      => self::USER_AGENT,
 				\CURLOPT_HEADERFUNCTION => static function ( $curl, string $line ) use ( &$header ): int {
+					// Each response in a redirect chain starts with a status line; only the last one's headers count.
+					if ( \str_starts_with( $line, 'HTTP/' ) ) {
+						$header = array();
+					}
 					$parts = \explode( ':', $line, 2 );
 					if ( 2 === \count( $parts ) ) {
 						$header[ \strtolower( \trim( $parts[0] ) ) ] = \trim( $parts[1] );
@@ -392,16 +410,21 @@ SH;
 	 * Whether the site turns away the checks themselves, so "not public" can't be trusted.
 	 *
 	 * Asks for a file that doesn't exist. A site answers that with a 404; one behind a firewall or a bot
-	 * challenge answers with the same refusal it gives every request.
+	 * challenge answers with the same refusal it gives every request, and one with a catch-all rule
+	 * serves something for any path, so "public" would mean nothing either.
 	 *
 	 * @param   string $base The scheme and host.
 	 *
-	 * @return  string|null The refusal, e.g. `blocked (403)`, or null when the checks get through.
+	 * @return  string|null What the site answers every check with, e.g. `blocked (403)`, or null when the checks get through.
 	 */
 	public static function refuses_checks( string $base ): ?string {
 		$state = self::probe( $base, 't51-probe-' . \bin2hex( \random_bytes( 6 ) ) . '.txt' )['state'];
 
-		return 1 === \preg_match( '/^blocked \((401|403|418|428|429|503)\)$/', $state ) || 'unreachable' === $state ? $state : null;
+		if ( 'public' === $state ) {
+			return 'a file, even for paths that don\'t exist';
+		}
+
+		return 'unreachable' === $state || 1 === \preg_match( '/^blocked \((401|403|418|428|429|503)\)$/', $state ) ? $state : null;
 	}
 
 	/**

@@ -238,6 +238,10 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 		}
 
 		foreach ( $rows as $row ) {
+			// A scan export made with --all also lists files the scan found were not served; those stay.
+			if ( \in_array( \strtolower( $row['public'] ?? '' ), array( 'no', 'skipped' ), true ) ) {
+				continue;
+			}
 			$risk = \strtolower( $row['risk'] ?? $row['priority'] ?? '' );
 			if ( '' === $risk || \in_array( $risk, $this->risks, true ) ) {
 				$this->files[ $row['site_id'] ][] = $row['path'];
@@ -289,13 +293,14 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 			return $this->failure( self::REASON_ERROR, 'Could not find the web root over SSH.' );
 		}
 
-		$host  = normalize_wpcom_site_host( (string) ( $site->siteurl ?? '' ) );
-		$base  = Exposed_Files::base_url( $site );
-		$paths = empty( $this->named_sites ) ? $this->files[ (string) $site->userblog_id ] : $this->find_public_files( $ssh, $base );
+		$host = normalize_wpcom_site_host( (string) ( $site->siteurl ?? '' ) );
+		$base = Exposed_Files::base_url( $site );
+		// What the scan of a named site could not finish looking at, so the site is followed up rather than settled.
+		[ $paths, $unfinished ] = empty( $this->named_sites ) ? array( $this->files[ (string) $site->userblog_id ], '' ) : $this->find_public_files( $ssh, $base );
 		if ( empty( $paths ) ) {
 			return array(
-				'status' => 'unchanged',
-				'note'   => 'no public files found' . ( Exposed_Files::RISKS === $this->risks ? '' : ' at risk ' . \implode( ', ', $this->risks ) ),
+				'status' => '' === $unfinished || $this->dry_run ? 'unchanged' : 'partial',
+				'note'   => 'no public files found' . ( Exposed_Files::RISKS === $this->risks ? '' : ' at risk ' . \implode( ', ', $this->risks ) ) . $unfinished,
 			);
 		}
 
@@ -333,16 +338,17 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 		$gone     = $tally['gone'] ?? 0;
 		$all_gone = \count( $paths ) === $gone;
 		$status   = match ( true ) {
-			$this->dry_run       => 'previewed',
-			0 < $failed          => 'partial',
-			$all_gone            => 'unchanged',
-			$this->download_only => 'downloaded',
-			default              => 'removed',
+			$this->dry_run                    => 'previewed',
+			0 < $failed || '' !== $unfinished => 'partial',
+			$all_gone                         => 'unchanged',
+			$this->download_only              => 'downloaded',
+			default                           => 'removed',
 		};
 
 		return array(
 			'status'  => $status,
 			'note'    => \sprintf( '%d file(s), %s', \count( $paths ), \implode( ', ', \array_map( static fn( string $outcome, int $count ) => "$count $outcome", \array_keys( $tally ), $tally ) ) )
+				. $unfinished
 				. ( empty( $problems ) ? '' : ': ' . \implode( ' | ', $problems ) ),
 			'columns' => array(
 				'files'   => (string) \count( $paths ),
@@ -365,14 +371,19 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 	 *
 	 * @throws  \RuntimeException If the site answers every check the same way, so nothing can be confirmed public.
 	 *
-	 * @return  string[] Paths relative to the web root.
+	 * @return  array{ 0: string[], 1: string } Paths relative to the web root, and what the scan could not
+	 *          finish looking at (empty when it looked at everything), ready to append to a note.
 	 */
 	private function find_public_files( SSH2 $ssh, string $base ): array {
-		$files = Exposed_Files::classify( $this->parse_tagged( $this->exec( $ssh, Exposed_Files::scan_script() )['output'] )['F'] ?? array() );
+		$tags   = $this->parse_tagged( $this->exec( $ssh, Exposed_Files::scan_script() )['output'] );
+		$total  = (int) ( $tags['TOTAL'][0] ?? 0 );
+		$capped = $total > Exposed_Files::MAX_FILES ? '; listing capped at ' . Exposed_Files::MAX_FILES . " of $total matches, so files past the cap were not looked at" : '';
+
 		// Files the quarantine refuses, such as logs inside plugins, would only show up as failures.
+		$files = Exposed_Files::classify( $tags['F'] ?? array() );
 		$files = \array_filter( $files, fn( array $file ) => \in_array( $file['risk'], $this->risks, true ) && null === $this->refusal( $file['path'] ) );
 		if ( empty( $files ) ) {
-			return array();
+			return array( array(), $capped );
 		}
 
 		$refusal = Exposed_Files::refuses_checks( $base );
@@ -387,7 +398,8 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 			}
 		}
 
-		return $public;
+		$unchecked = \count( $files ) - Exposed_Files::MAX_PROBES;
+		return array( $public, ( 0 < $unchecked ? "; $unchecked more not checked (over the limit of " . Exposed_Files::MAX_PROBES . ' checks), run it again once these are gone' : '' ) . $capped );
 	}
 
 	/**

@@ -220,12 +220,13 @@ final class Site_Exposed_Files_Scan extends Abstract_Fleet_Command {
 			return $this->failure( self::REASON_ERROR, 'Could not find the web root over SSH (' . ( $result['error'] ?: 'no output' ) . ').' );
 		}
 
-		$files = Exposed_Files::classify( $tags['F'] ?? array() );
-		$total = (int) ( $tags['TOTAL'][0] ?? \count( $files ) );
+		$files  = Exposed_Files::classify( $tags['F'] ?? array() );
+		$total  = (int) ( $tags['TOTAL'][0] ?? \count( $files ) );
+		$capped = $total > Exposed_Files::MAX_FILES ? '; listing capped at ' . Exposed_Files::MAX_FILES . " of $total matches, so files past the cap were not looked at" : '';
 		if ( empty( $files ) ) {
 			return array(
-				'status'  => 'clean',
-				'note'    => 'nothing found',
+				'status'  => '' === $capped ? 'clean' : 'unconfirmed',
+				'note'    => 'nothing found' . $capped,
 				'columns' => array(
 					'found'  => '0',
 					'public' => '0',
@@ -265,24 +266,27 @@ final class Site_Exposed_Files_Scan extends Abstract_Fleet_Command {
 		$high   = \array_filter( $public, static fn( array $file ) => 'high' === $file['risk'] );
 		$lines  = \array_map( static fn( array $file ) => \sprintf( '%s %s:%s (%s, %s, %s)', $file['risk'], $file['category'], $file['path'], Exposed_Files::human_size( $file['size'] ), \gmdate( 'Y-m-d', $file['mtime'] ), $file['state'] ), $files );
 
-		$harmless = \count( \array_filter( $files, static fn( array $file ) => 'harmless' === $file['risk'] ) );
-		$note     = \sprintf(
-			'%d file(s) found, %d public (%d high risk)%s%s',
+		$harmless  = \count( \array_filter( $files, static fn( array $file ) => 'harmless' === $file['risk'] ) );
+		$unchecked = null === $refusal ? \count( \array_filter( $files, static fn( array $file ) => 'unconfirmed' === $file['public'] ) ) : 0;
+		$note      = \sprintf(
+			'%d file(s) found, %d public (%d high risk)%s%s%s',
 			\count( $files ),
 			\count( $public ),
 			\count( $high ),
 			0 < $harmless ? ", $harmless known to be harmless" : '',
-			$total > Exposed_Files::MAX_FILES ? '; listing capped at ' . Exposed_Files::MAX_FILES . " of $total matches" : ''
+			0 < $unchecked ? ", $unchecked not checked (over the limit of " . Exposed_Files::MAX_PROBES . ' checks)' : '',
+			$capped
 		);
 		if ( null !== $refusal ) {
 			$note .= "; the site answers every check with $refusal, so whether the files are public is unconfirmed";
 		}
 
 		return array(
+			// Anything the scan could not finish looking at puts the site on the follow-up list.
 			'status'  => match ( true ) {
-				! empty( $public )  => 'exposed',
-				null !== $refusal   => 'unconfirmed',
-				default             => 'present',
+				! empty( $public )                                    => 'exposed',
+				null !== $refusal || 0 < $unchecked || '' !== $capped => 'unconfirmed',
+				default                                               => 'present',
 			},
 			'note'    => $note,
 			'columns' => array(
