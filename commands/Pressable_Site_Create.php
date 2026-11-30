@@ -129,6 +129,15 @@ final class Pressable_Site_Create extends Command {
 		$repo_text     = $this->gh_repository ? "and deploying the `{$this->gh_repository->full_name}` repository to it {$template_text}" : 'without connecting it to a GitHub repository';
 		$output->writeln( "<fg=magenta;options=bold>Creating new Pressable site named `$this->name` in the $this->datacenter datacenter $repo_text.</>" );
 
+		if ( $this->gh_repository && ! ensure_github_repository_readable( $this->gh_repository, $this, $input, $output ) ) {
+			$output->writeln(
+				$this->repository_created
+					? "<error>Deploying to the site needs the repository, so the site was not created, but the repository {$this->gh_repository->full_name} was. Once git can read it, run this command again, then `team51 pressable:prepare-site-repository <site ID> --repository={$this->gh_repository->name} --branch=trunk --push` and `team51 pressable:connect-site-repository <site ID> {$this->gh_repository->name} --branch=trunk`. Aborting!</error>"
+					: '<error>Deploying to the site needs the repository, so nothing was created. Aborting!</error>'
+			);
+			return Command::FAILURE;
+		}
+
 		// Create the site and wait for it to be deployed.
 		$site = create_pressable_site( "$this->name-production", $this->datacenter );
 		if ( \is_null( $site ) ) {

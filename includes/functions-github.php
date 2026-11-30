@@ -1,8 +1,14 @@
 <?php
 
+use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Helper\ProgressBar;
+use Symfony\Component\Console\Question\ConfirmationQuestion;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Process;
+
+const GITHUB_ACCESS_TIMEOUT = 'git did not answer within 60 seconds.';
 
 // region API
 
@@ -200,6 +206,127 @@ function get_github_repository_autocomplete_values(): array {
 // endregion
 
 // region HELPERS
+
+/**
+ * Returns the URL the Pressable commands clone a GitHub repository from.
+ *
+ * @param   stdClass $repository The GitHub repository.
+ *
+ * @return  string
+ */
+function get_github_repository_git_url( stdClass $repository ): string {
+	return (string) ( $repository->ssh_url ?? $repository->clone_url ?? "https://github.com/$repository->full_name.git" );
+}
+
+/**
+ * Returns git's error when it cannot read a GitHub repository without asking for a passphrase or password, or null when it can.
+ *
+ * @param   string $git_url The repository's URL.
+ *
+ * @return  string|null The error output, or null on success.
+ */
+function probe_github_repository_access( string $git_url ): ?string {
+	$ssh = (string) getenv( 'GIT_SSH_COMMAND' );
+	if ( '' === $ssh ) {
+		$configured = new Process( array( 'git', 'config', '--get', 'core.sshCommand' ), sys_get_temp_dir() );
+		$configured->run();
+		$ssh = trim( $configured->getOutput() );
+	}
+
+	// Git prefers GIT_SSH_COMMAND, then core.sshCommand, and only then GIT_SSH, a program that takes no options.
+	$env = array( 'GIT_TERMINAL_PROMPT' => '0' );
+	if ( '' !== $ssh || '' === (string) getenv( 'GIT_SSH' ) ) {
+		$env['GIT_SSH_COMMAND'] = ( '' !== $ssh ? $ssh : 'ssh' ) . ' -o BatchMode=yes';
+	}
+
+	$process = new Process( array( 'git', 'ls-remote', $git_url, 'HEAD' ), sys_get_temp_dir(), $env, null, 60 );
+	try {
+		$process->run();
+	} catch ( ProcessTimedOutException ) {
+		return GITHUB_ACCESS_TIMEOUT;
+	}
+	if ( $process->isSuccessful() ) {
+		return null;
+	}
+
+	return trim( $process->getErrorOutput() ) ?: "git exited with code {$process->getExitCode()}.";
+}
+
+/**
+ * Returns the line of git's error output that says why it failed, passing over ssh's warnings.
+ *
+ * @param   string $error The error output.
+ *
+ * @return  string
+ */
+function summarize_github_access_error( string $error ): string {
+	$lines = array_values( array_filter( array_map( 'trim', explode( "\n", $error ) ) ) );
+	foreach ( $lines as $line ) {
+		if ( 1 === preg_match( '/permission denied|host key verification failed|host key is known|^error:|^fatal:/i', $line ) ) {
+			return $line;
+		}
+	}
+	foreach ( $lines as $line ) {
+		if ( ! str_starts_with( strtolower( $line ), 'warning:' ) ) {
+			return $line;
+		}
+	}
+
+	return $lines[0] ?? $error;
+}
+
+/**
+ * Checks that git can read a GitHub repository before a command starts work that needs it, offering to load a locked SSH key into the agent.
+ *
+ * @param   stdClass        $repository The GitHub repository.
+ * @param   Command         $command    The running command, whose question helper asks.
+ * @param   InputInterface  $input      The input object.
+ * @param   OutputInterface $output     The output object.
+ *
+ * @return  boolean
+ */
+function ensure_github_repository_readable( stdClass $repository, Command $command, InputInterface $input, OutputInterface $output ): bool {
+	$git_url = get_github_repository_git_url( $repository );
+	$error   = probe_github_repository_access( $git_url );
+	if ( is_null( $error ) ) {
+		return true;
+	}
+
+	$key_refused = static fn( string $error ): bool => 1 === preg_match( '/permission denied \(publickey/i', $error );
+	if ( $key_refused( $error ) && $input->isInteractive() && Process::isTtySupported() ) {
+		$output->writeln( "<comment>GitHub refused your SSH key for $repository->full_name, most likely because its passphrase is not loaded.</comment>" );
+		$question = new ConfirmationQuestion( '<question>Load it now with `ssh-add`? You type the passphrase once, and git uses the key from then on. [Y/n]</question> ', true );
+		if ( true === $command->getHelper( 'question' )->ask( $input, $output, $question ) ) {
+			$add = new Process( array( 'ssh-add' ) );
+			$add->setTty( true );
+			$add->setTimeout( null );
+			$add->run();
+
+			$error = probe_github_repository_access( $git_url );
+			if ( is_null( $error ) ) {
+				return true;
+			}
+			if ( $add->isSuccessful() && $key_refused( $error ) ) {
+				$output->writeln( '<comment>ssh-add loaded a key, but GitHub still refused it, so GitHub may know a different key.</comment>' );
+			} elseif ( ! $add->isSuccessful() ) {
+				$output->writeln( "<comment>ssh-add did not load a key (exit code {$add->getExitCode()}).</comment>" );
+			}
+		}
+	}
+
+	$reason = summarize_github_access_error( $error );
+	$output->writeln(
+		match ( true ) {
+			$key_refused( $error ) => "<error>GitHub refused your SSH key for $repository->full_name: $reason</error>\n<error>Load the key GitHub knows with `ssh-add <key>`, such as `ssh-add ~/.ssh/id_ed25519` (on macOS, `--apple-use-keychain` keeps it loaded after a restart), then run the command again.</error>",
+			1 === preg_match( '/host key verification failed|host key is known/i', $error ) => "<error>ssh does not know GitHub's host key yet: $reason</error>\n<error>Run `ssh -T git@github.com` once, accept the key if its fingerprint matches the one GitHub publishes, then run the command again.</error>",
+			1 === preg_match( '/repository not found/i', $error ) => "<error>GitHub has no repository $repository->full_name that the account behind your SSH key can see: $reason</error>",
+			GITHUB_ACCESS_TIMEOUT === $error => "<error>GitHub did not answer within 60 seconds when reading $repository->full_name. Check your network, then run the command again.</error>",
+			default => "<error>git cannot read $repository->full_name from $git_url: $reason</error>",
+		}
+	);
+
+	return false;
+}
 
 /**
  * Parses a GitHub repository URL into its components.

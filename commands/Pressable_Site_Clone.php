@@ -255,7 +255,7 @@ final class Pressable_Site_Clone extends Command {
 		$status       = Command::FAILURE;
 
 		try {
-			$status = $this->run_clone( $output, $created_site );
+			$status = $this->run_clone( $input, $output, $created_site );
 		} finally {
 			if ( Command::SUCCESS !== $status && ! \is_null( $created_site ) ) {
 				print_failed_clone_cleanup( $output, 'pressable', (string) $created_site->id, $created_site->url, $created_site->safety_net_confirmed );
@@ -268,14 +268,20 @@ final class Pressable_Site_Clone extends Command {
 	/**
 	 * Runs the clone.
 	 *
-	 * @param   OutputInterface $output The output object.
+	 * @param   InputInterface  $input         The input object.
+	 * @param   OutputInterface $output        The output object.
 	 * @param   \stdClass|null  $created_site  Set to the clone's ID, URL and Safety Net state as soon as the clone exists.
 	 *
 	 * @return  integer
 	 */
-	private function run_clone( OutputInterface $output, ?\stdClass &$created_site ): int {
+	private function run_clone( InputInterface $input, OutputInterface $output, ?\stdClass &$created_site ): int {
 		if ( empty( list_1password_vaults() ) ) {
 			$output->writeln( '<error>The 1Password CLI is not signed in or not responding, and the clone needs it to store its concierge password. Sign in with `op signin` and run the command again. Aborting!</error>' );
+			return Command::FAILURE;
+		}
+
+		if ( $this->gh_repo_branch && \is_null( $this->deployhq_project ) && ! ensure_github_repository_readable( $this->gh_repository, $this, $input, $output ) ) {
+			$output->writeln( '<error>Connecting the clone needs the repository, so nothing was created. Aborting!</error>' );
 			return Command::FAILURE;
 		}
 
