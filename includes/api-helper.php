@@ -59,14 +59,15 @@ final class API_Helper {
 	/**
 	 * Calls a given Pressable endpoint and returns the response.
 	 *
-	 * @param   string $endpoint The endpoint to call.
-	 * @param   string $method   The HTTP method to use. One of 'GET', 'POST', 'PUT', 'DELETE'.
-	 * @param   mixed  $body     The body to send with the request.
+	 * @param   string $endpoint     The endpoint to call.
+	 * @param   string $method       The HTTP method to use. One of 'GET', 'POST', 'PUT', 'DELETE'.
+	 * @param   mixed  $body         The body to send with the request.
+	 * @param   int[]  $quiet_errors HTTP statuses the caller handles, which are not printed as errors.
 	 *
 	 * @return  stdClass|stdClass[]|true|null
 	 */
-	public static function make_pressable_request( string $endpoint, string $method = 'GET', mixed $body = null ): stdClass|array|true|null {
-		return self::make_request( self::get_request_base_url() . "pressable/v1/$endpoint", $method, $body );
+	public static function make_pressable_request( string $endpoint, string $method = 'GET', mixed $body = null, array $quiet_errors = array() ): stdClass|array|true|null {
+		return self::make_request( self::get_request_base_url() . "pressable/v1/$endpoint", $method, $body, $quiet_errors );
 	}
 
 	/**
@@ -128,13 +129,14 @@ final class API_Helper {
 	/**
 	 * Calls the given endpoint and returns the response.
 	 *
-	 * @param   string $endpoint The endpoint to call.
-	 * @param   string $method   The HTTP method to use. One of 'GET', 'POST', 'PUT', 'DELETE'.
-	 * @param   mixed  $body     The body to send with the request.
+	 * @param   string $endpoint     The endpoint to call.
+	 * @param   string $method       The HTTP method to use. One of 'GET', 'POST', 'PUT', 'DELETE'.
+	 * @param   mixed  $body         The body to send with the request.
+	 * @param   int[]  $quiet_errors HTTP statuses the caller handles, which are not printed as errors.
 	 *
 	 * @return  stdClass|stdClass[]|true|null
 	 */
-	protected static function make_request( string $endpoint, string $method, mixed $body = null ): stdClass|array|true|null {
+	protected static function make_request( string $endpoint, string $method, mixed $body = null, array $quiet_errors = array() ): stdClass|array|true|null {
 		$body   = is_null( $body ) ? null : encode_json_content( $body );
 		$result = get_remote_content(
 			$endpoint,
@@ -149,7 +151,9 @@ final class API_Helper {
 
 		self::$last_http_code = (int) $result['headers']['http_code'];
 		if ( ! str_starts_with( (string) $result['headers']['http_code'], '2' ) ) {
-			console_writeln( "❌ API error ({$result['headers']['http_code']} $endpoint): " . $result['body'] );
+			if ( ! in_array( self::$last_http_code, $quiet_errors, true ) ) {
+				console_writeln( "❌ API error ({$result['headers']['http_code']} $endpoint): " . $result['body'] );
+			}
 
 			// A refused site name comes back with the reason, for the caller to show. OpsOasis called every
 			// refusal `site_already_exists` until it could tell why.

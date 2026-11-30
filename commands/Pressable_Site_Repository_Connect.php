@@ -149,6 +149,12 @@ final class Pressable_Site_Repository_Connect extends Command {
 	protected function execute( InputInterface $input, OutputInterface $output ): int {
 		$output->writeln( "<fg=magenta;options=bold>Connecting {$this->site->displayName} (ID {$this->site->id}) to the branch `$this->gh_repo_branch` of {$this->gh_repository->full_name}.</>" );
 
+		$requested = $this->get_requested_paths();
+		if ( array( 'wp-content', '' ) === array( $requested['destination_path'], $requested['repository_subdirectory'] ) && ! ensure_github_repository_readable( $this->gh_repository, $this, $input, $output ) ) {
+			$output->writeln( '<error>The first deploy cannot be checked without the repository. Nothing was connected.</error>' );
+			return Command::FAILURE;
+		}
+
 		if ( Command::SUCCESS !== $this->check_before_connecting( $input, $output ) ) {
 			return Command::FAILURE;
 		}
@@ -158,7 +164,6 @@ final class Pressable_Site_Repository_Connect extends Command {
 			$output->writeln( '<comment>Failed to read the deploy history, so a deploy will be queued after connecting.</comment>' );
 		}
 
-		$requested = $this->get_requested_paths();
 		$clone_url = $this->gh_repository->clone_url ?? "https://github.com/{$this->gh_repository->full_name}.git";
 		$git       = connect_pressable_site_repository( $this->site->id, $clone_url, $this->gh_repo_branch, $requested['destination_path'], $requested['repository_subdirectory'] );
 		if ( \is_null( $git ) ) {
@@ -258,9 +263,8 @@ final class Pressable_Site_Repository_Connect extends Command {
 		}
 
 		if ( array( 'wp-content', '' ) === array( $requested['destination_path'], $requested['repository_subdirectory'] ) ) {
-			$clone_url = $this->gh_repository->clone_url ?? "https://github.com/{$this->gh_repository->full_name}.git";
-			$branch    = read_github_branch_for_pressable( $this->gh_repository->ssh_url ?? $clone_url, $this->gh_repo_branch );
-			$listing   = list_pressable_site_wp_content( (string) $this->site->id );
+			$branch  = read_github_branch_for_pressable( get_github_repository_git_url( $this->gh_repository ), $this->gh_repo_branch );
+			$listing = list_pressable_site_wp_content( (string) $this->site->id );
 			if ( \is_null( $branch ) || \is_null( $listing ) ) {
 				$output->writeln( '<error>Could not read ' . ( \is_null( $branch ) ? 'the branch' : 'the site\'s files over SSH' ) . ', so the first deploy cannot be previewed. Nothing was connected.</error>' );
 				return Command::FAILURE;

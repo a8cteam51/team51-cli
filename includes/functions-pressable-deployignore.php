@@ -896,9 +896,9 @@ function describe_live_deployhq_server( stdClass $server, string $project, stdCl
  */
 function list_deployhq_servers_for_pressable_site( stdClass $site, stdClass $repository ): ?array {
 	$found  = array();
-	$config = API_Helper::make_pressable_request( "sites/$site->id/deployhq" );
+	$config = API_Helper::make_pressable_request( "sites/$site->id/deployhq", 'GET', null, array( 404 ) );
 	if ( is_null( $config ) && 404 === API_Helper::$last_http_code ) {
-		console_writeln( '<comment>The 404 above means OpsOasis found no DeployHQ server for the site; its projects for the repository are checked next.</comment>' );
+		console_writeln( '<comment>OpsOasis maps no DeployHQ server to the site, so the DeployHQ projects for the repository are checked instead.</comment>', OutputInterface::VERBOSITY_VERBOSE );
 	} elseif ( is_null( $config ) ) {
 		return null;
 	} else {

@@ -218,6 +218,10 @@ final class Pressable_Site_Repository_Prepare extends Command {
 	protected function execute( InputInterface $input, OutputInterface $output ): int {
 		$output->writeln( "<fg=magenta;options=bold>Preparing `$this->branch` of {$this->gh_repository->full_name} for {$this->site->displayName} (ID {$this->site->id}).</>" );
 
+		if ( ! ensure_github_repository_readable( $this->gh_repository, $this, $input, $output ) ) {
+			return Command::FAILURE;
+		}
+
 		$this->work_dir = \sys_get_temp_dir() . '/team51-prepare-' . \bin2hex( \random_bytes( 6 ) );
 		try {
 			return $this->prepare( $input, $output );
@@ -239,7 +243,7 @@ final class Pressable_Site_Repository_Prepare extends Command {
 	 * @return  int The command's exit code.
 	 */
 	private function prepare( InputInterface $input, OutputInterface $output ): int {
-		$clone = $this->run_process( array( 'git', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', 'clone', '--quiet', '--filter=blob:none', '--single-branch', '--branch', $this->branch, $this->gh_repository->ssh_url, $this->work_dir ), \sys_get_temp_dir() );
+		$clone = $this->run_process( array( 'git', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.process=', '-c', 'filter.lfs.required=false', 'clone', '--quiet', '--filter=blob:none', '--single-branch', '--branch', $this->branch, get_github_repository_git_url( $this->gh_repository ), $this->work_dir ), \sys_get_temp_dir() );
 		if ( ! $clone->isSuccessful() ) {
 			$output->writeln( "<error>Failed to clone `$this->branch` of {$this->gh_repository->full_name}.</error>" );
 			return Command::FAILURE;
