@@ -1519,22 +1519,86 @@ function maybe_output_wpcom_failed_sites_table( OutputInterface $output, array $
 	$sites        = $sites ?? get_wpcom_sites( array( 'fields' => 'ID,URL' ) );
 	$header_title = $header_title ?? 'Sites that failed to be processed';
 
-	output_table(
-		$output,
-		array_map(
-			static function ( string $site_id, stdClass $wp_error ) use ( $sites ) {
-				$site = $sites[ $site_id ];
-				return array(
-					$site->ID ?? $site->userblog_id ?? $site->blog_id,
-					$site->URL ?? $site->siteurl ?? $site->site_url, // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
-					encode_json_content( $wp_error->errors ),
-				);
-			},
-			array_keys( $errors ),
-			$errors
-		),
-		array( 'WPCOM Site ID', 'Site URL', 'Error' ),
-		$header_title
+	$rows = array_map(
+		static function ( int|string $site_id, stdClass $wp_error ) use ( $sites ) {
+			$site = $sites[ $site_id ] ?? null;
+			return array(
+				$site->ID ?? $site->userblog_id ?? $site->blog_id ?? $site_id,
+				$site->URL ?? $site->siteurl ?? $site->site_url ?? '', // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase
+				...describe_wpcom_site_error( $wp_error ),
+			);
+		},
+		array_keys( $errors ),
+		$errors
 	);
+
+	// Group the sites by reason so the same failure reads as one block.
+	usort( $rows, static fn( array $a, array $b ) => array( $a[2], $a[1] ) <=> array( $b[2], $b[1] ) );
+
+	output_table( $output, $rows, array( 'WPCOM Site ID', 'Site URL', 'Reason', 'Details' ), $header_title );
+
+	$reasons = array_count_values( array_column( $rows, 2 ) );
+	arsort( $reasons );
+	$output->writeln(
+		'<comment>' . count( $rows ) . ' site(s) failed: ' . implode(
+			', ',
+			array_map( static fn( string $reason, int $count ) => "$count $reason", array_keys( $reasons ), $reasons )
+		) . '.</comment>'
+	);
+}
+
+/**
+ * Turns the error a site returned through a WPCOM batch request into a short reason and details.
+ *
+ * The message is usually a status line followed by the site's JSON error, like `Bad Request: {"error":"…","message":"…"}`.
+ * When the site answered with a page instead of the API, the JSON carries the page's text in `data.raw_body`,
+ * and arrives cut short, so the fields are read with a pattern when the JSON does not decode.
+ *
+ * @param   stdClass $wp_error The error, as a serialized WP_Error.
+ *
+ * @return  string[] The reason and the details.
+ */
+function describe_wpcom_site_error( stdClass $wp_error ): array {
+	$errors  = (array) ( $wp_error->errors ?? array() );
+	$code    = (string) ( array_key_first( $errors ) ?? 'unknown' );
+	$message = trim( (string) ( ( (array) ( $errors[ $code ] ?? array() ) )[0] ?? '' ) );
+	$status  = is_numeric( $code ) ? "HTTP $code" : $code;
+
+	$slug     = '';
+	$detail   = $message;
+	$raw_body = '';
+	if ( preg_match( '/^[^{]*?:\s*(\{.*)$/s', $message, $matches ) ) {
+		$body = json_decode( $matches[1] );
+		if ( is_object( $body ) ) {
+			$slug     = (string) ( $body->error ?? $body->code ?? '' );
+			$detail   = (string) ( $body->message ?? '' );
+			$raw_body = (string) ( $body->data->raw_body ?? '' );
+		} else {
+			$field    = static fn( string $name ) => preg_match( '/"' . $name . '":"((?:[^"\\\\]|\\\\.)*)/', $matches[1], $value )
+				? (string) ( json_decode( '"' . $value[1] . '"' ) ?? stripslashes( $value[1] ) )
+				: '';
+			$slug     = $field( 'error' );
+			$detail   = $field( 'message' );
+			$raw_body = $field( 'raw_body' );
+		}
+	}
+
+	$shorten  = static fn( string $text, int $width = 60 ) => mb_strimwidth( trim( preg_replace( '/\s+/u', ' ', html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5 ) ) ), 0, $width, '…' );
+	$with_raw = static fn( string $prefix ) => '' === trim( $raw_body ) ? $prefix : $prefix . ': ' . $shorten( $raw_body, 45 );
+
+	return match ( true ) {
+		in_array( $slug, array( 'rest_invalid_signature', 'unknown_token', 'invalid_token', 'token_unknown' ), true ) => array( 'Jetpack connection broken', "$status · $slug" ),
+		'rest_no_route' === $slug => array( 'API route not found on site', "$status · $slug" ),
+		'http_request_failed' === $slug && str_contains( $detail, 'cURL error 28' ) => array( 'Timed out', 'cURL error 28: Connection timed out' ),
+		'http_request_failed' === $slug && str_contains( $detail, 'valid URL' ) => array( 'Invalid site URL', $shorten( $detail ) ),
+		'http_request_failed' === $slug => array( 'Could not connect', $shorten( $detail ) ),
+		'no_response_body' === $slug && 'Domain not found' === trim( $raw_body ) => array( 'Domain not found on host', $status ),
+		'no_response_body' === $slug && '410' === $code => array( 'Site disabled', "$status Gone" ),
+		'no_response_body' === $slug && in_array( $code, array( '401', '403' ), true ) => array( 'Access denied', $with_raw( $status ) ),
+		'no_response_body' === $slug => array( 'Web page returned instead of API', $with_raw( $status ) ),
+		'empty_response' === $code => array( 'No data returned', $shorten( $message ) ),
+		'' !== $slug => array( 'Site returned an error', $shorten( "$status · $slug: $detail" ) ),
+		default => array( 'Request failed', $shorten( "$status: $message" ) ),
+	};
 }
 // endregion
