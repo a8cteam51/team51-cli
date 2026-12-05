@@ -226,7 +226,7 @@ final class Jetpack_Plugin_Update extends Command {
 			$now = $was;
 
 			if ( isset( $errors[ $site_id ] ) ) {
-				$now    = encode_json_content( $errors[ $site_id ]->errors ?? $errors[ $site_id ] );
+				$now    = \vsprintf( '%s (%s)', describe_wpcom_site_error( $errors[ $site_id ] ) );
 				$result = 'failed';
 			} elseif ( isset( $results[ $site_id ] ) ) {
 				$now    = (string) ( $results[ $site_id ]->version ?? $was );

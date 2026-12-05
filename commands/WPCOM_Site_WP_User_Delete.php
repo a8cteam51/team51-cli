@@ -186,7 +186,7 @@ final class WPCOM_Site_WP_User_Delete extends Command {
 
 		// A site that can't be processed is skipped, so one bad site doesn't stop the user being deleted from the rest.
 		foreach ( $find_reassign_errors ?? array() as $site_id => $error ) {
-			$this->skip_site( $output, $site_id, 'Could not search the site for administrators: ' . encode_json_content( $error->errors ) );
+			$this->skip_site( $output, $site_id, 'Could not search the site for administrators: ' . vsprintf( '%s (%s)', describe_wpcom_site_error( $error ) ) );
 		}
 
 		foreach ( $api_site_admins as $site_id => $site_users ) {
