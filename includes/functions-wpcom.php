@@ -1559,10 +1559,21 @@ function maybe_output_wpcom_failed_sites_table( OutputInterface $output, array $
  * @return  string[] The reason and the details.
  */
 function describe_wpcom_site_error( stdClass $wp_error ): array {
+	// A text that was cut mid-character is not valid UTF-8, so the whitespace is only collapsed when it can be.
+	$shorten = static function ( string $text, int $width = 60 ): string {
+		$text = html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5 );
+		return mb_strimwidth( trim( preg_replace( '/\s+/u', ' ', $text ) ?? $text ), 0, $width, '…' );
+	};
+
+	// A failed SSH fallback (see Parallel_Process) carries its code in `error` and its details as a plain string.
+	if ( is_scalar( $wp_error->errors ?? null ) ) {
+		return array( 'SSH fallback failed', $shorten( ( $wp_error->error ?? 'unknown' ) . ': ' . $wp_error->errors ) );
+	}
+
 	$errors  = (array) ( $wp_error->errors ?? array() );
 	$code    = (string) ( array_key_first( $errors ) ?? 'unknown' );
 	$message = trim( (string) ( ( (array) ( $errors[ $code ] ?? array() ) )[0] ?? '' ) );
-	$status  = is_numeric( $code ) ? "HTTP $code" : $code;
+	$status  = preg_match( '/^\d{3}$/', $code ) ? "HTTP $code" : $code;
 
 	$slug     = '';
 	$detail   = $message;
@@ -1583,7 +1594,6 @@ function describe_wpcom_site_error( stdClass $wp_error ): array {
 		}
 	}
 
-	$shorten  = static fn( string $text, int $width = 60 ) => mb_strimwidth( trim( preg_replace( '/\s+/u', ' ', html_entity_decode( strip_tags( $text ), ENT_QUOTES | ENT_HTML5 ) ) ), 0, $width, '…' );
 	$with_raw = static fn( string $prefix ) => '' === trim( $raw_body ) ? $prefix : $prefix . ': ' . $shorten( $raw_body, 45 );
 
 	return match ( true ) {
