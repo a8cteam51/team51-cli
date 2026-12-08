@@ -28,11 +28,13 @@ final class Exposed_Files {
 	public const CATEGORIES = array( 'sql', 'wxr', 'backup', 'log', 'csv' );
 
 	/**
-	 * The most files listed per site, so a site with a huge uploads directory can't flood the run.
+	 * The most files listed per site, so a site with a huge uploads directory can't flood the run. XML files
+	 * that aren't WordPress exports don't count toward it, and plugin and theme folders, where most of the
+	 * noise is, are listed last, so the cap cuts those before a leftover export elsewhere.
 	 *
 	 * @var int
 	 */
-	public const MAX_FILES = 5000;
+	public const MAX_FILES = 20000;
 
 	/**
 	 * The most files checked over HTTP per site. The riskiest are checked first.
@@ -107,6 +109,14 @@ final class Exposed_Files {
 	private const PRUNED_PATHS = array( './wp-content/cache', './wp-content/boost-cache', './wp-content/et-cache', './wp-content/litespeed' );
 
 	/**
+	 * Code folders, listed after the rest of the site. They ship schema files, sample data and
+	 * translations, nearly all of it noise, so they would otherwise use up the cap first.
+	 *
+	 * @var string[]
+	 */
+	private const CODE_DIRECTORIES = array( './wp-content/plugins', './wp-content/mu-plugins', './wp-content/themes' );
+
+	/**
 	 * Files that are public by design or hold nothing private, with the reason.
 	 *
 	 * @var array<string, string>
@@ -173,7 +183,8 @@ final class Exposed_Files {
 	 *   F=<wxr|->\t<size>\t<mtime>\t<path>  a matching file, path relative to the web root
 	 *   TOTAL=<n>                          how many files matched before the cap
 	 *
-	 * XML files are only reported when their first 4 KB look like a WordPress export.
+	 * XML files are only reported, and counted toward the cap, when their first 4 KB look like a WordPress
+	 * export. Plugin and theme folders are listed after the rest of the site.
 	 *
 	 * @return  string
 	 */
@@ -185,35 +196,38 @@ for d in /srv/htdocs htdocs /htdocs; do if [ -d "$d/wp-content" ]; then ROOT="$d
 [ -z "$ROOT" ] && exit 0
 cd "$ROOT" || exit 0
 echo "ROOT=$ROOT"
-find . \( -type d \( {PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n' 2>/dev/null \
-	| awk -v max={MAX} 'NR <= max { print } END { print "TOTAL=" NR }' \
-	| while IFS= read -r line; do
-		case "$line" in
-			TOTAL=*) echo "$line" ;;
-			*)
-				p="${line#*	*	}"
-				case "$p" in
-					*.[xX][mM][lL])
-						if head -c 4096 -- "$p" 2>/dev/null | grep -qiE 'wxr_version|wordpress\.org/export'; then echo "F=wxr	$line"; fi ;;
-					*) echo "F=-	$line" ;;
-				esac ;;
-		esac
+{
+	find . \( -type d \( {PRUNE} -o {CODE_PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n'
+	for d in {CODE}; do
+		[ -d "$d" ] && find "$d" \( -type d \( {PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n'
 	done
+} 2>/dev/null \
+	| while IFS= read -r line; do
+		p="${line#*	*	}"
+		case "$p" in
+			*.[xX][mM][lL])
+				if head -c 4096 -- "$p" 2>/dev/null | grep -qiE 'wxr_version|wordpress\.org/export'; then echo "F=wxr	$line"; fi ;;
+			*) echo "F=-	$line" ;;
+		esac
+	done \
+	| awk -v max={MAX} 'NR <= max { print } END { print "TOTAL=" NR }'
 SH;
 		// phpcs:enable WordPress.WP.CapitalPDangit.MisspelledInText
 
 		return \strtr(
 			$script,
 			array(
-				'{PRUNE}' => \implode(
+				'{PRUNE}'      => \implode(
 					' -o ',
 					\array_merge(
 						\array_map( static fn( string $name ) => '-name ' . \escapeshellarg( $name ), self::PRUNED_DIRECTORIES ),
 						\array_map( static fn( string $path ) => '-path ' . \escapeshellarg( $path ), self::PRUNED_PATHS )
 					)
 				),
-				'{NAMES}' => \implode( ' -o ', \array_map( static fn( string $name ) => '-iname ' . \escapeshellarg( $name ), self::NAME_PATTERNS ) ),
-				'{MAX}'   => (string) self::MAX_FILES,
+				'{CODE_PRUNE}' => \implode( ' -o ', \array_map( static fn( string $path ) => '-path ' . \escapeshellarg( $path ), self::CODE_DIRECTORIES ) ),
+				'{CODE}'       => \implode( ' ', \array_map( 'escapeshellarg', self::CODE_DIRECTORIES ) ),
+				'{NAMES}'      => \implode( ' -o ', \array_map( static fn( string $name ) => '-iname ' . \escapeshellarg( $name ), self::NAME_PATTERNS ) ),
+				'{MAX}'        => (string) self::MAX_FILES,
 			)
 		);
 	}
