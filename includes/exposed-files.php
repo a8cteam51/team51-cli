@@ -160,7 +160,14 @@ final class Exposed_Files {
 	 *
 	 * @var string
 	 */
-	private const PEOPLE_NAME = '/(user|member|donor|donation|payment|subscri|order|customer|guest|contact|email|attendee|registr|submission|survey|lead|youth|player|student|patient|client)/i';
+	private const PEOPLE_NAME = '/(user|member|donor|donation|payment|subscri|order|customer|guest|contact|email|attendee|registr|submission|survey|lead|youth|player|student|patient|client|comment)/i';
+
+	/**
+	 * The name WordPress.com gives an export download: `<site>.wordpress.com-YYYY-MM-DD-HH_MM_SS-<hash>.zip`.
+	 *
+	 * @var string
+	 */
+	private const WPCOM_EXPORT_NAME = '/\.wordpress\.com-\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}(-[a-z0-9]+)?\.zip$/i';
 
 	// endregion
 
@@ -301,7 +308,9 @@ SH;
 			1 === \preg_match( self::DATA_DIRECTORIES, "/$path" ) => array( 'high', 'plugin or manual export, import or backup' ),
 			\in_array( $category, array( 'backup', 'csv' ), true ) && 1 === \preg_match( self::DATA_NAME, $name ) => array( 'high', 'name suggests a dump, export or backup' ),
 			'backup' === $category && 1 === \preg_match( '/\.wpress$/i', $name ) => array( 'high', 'All-in-One WP Migration site archive' ),
+			'backup' === $category && 1 === \preg_match( self::WPCOM_EXPORT_NAME, $name ) => array( 'high', 'WordPress.com export download: authors\' emails, commenters\' emails and IPs, drafts' ),
 			'backup' === $category && 1 === \preg_match( '/\.php\.(bak|backup|old|orig|save)$|\.php~$/i', $name ) => array( 'medium', 'renamed PHP file, served as readable source code' ),
+			'csv' === $category && 1 === \preg_match( self::PEOPLE_NAME, $name ) => array( 'high', 'spreadsheet; name suggests a list of people' ),
 			'csv' === $category => array( 'medium', 'spreadsheet; may list people' ),
 			'log' === $category => array( 'low', 'log; may hold emails, IP addresses or server paths' ),
 			default             => array( 'low', 'archive or leftover; contents unknown' ),
