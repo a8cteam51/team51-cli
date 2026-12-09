@@ -28,11 +28,13 @@ final class Exposed_Files {
 	public const CATEGORIES = array( 'sql', 'wxr', 'backup', 'log', 'csv' );
 
 	/**
-	 * The most files listed per site, so a site with a huge uploads directory can't flood the run.
+	 * The most files listed per site, so a site with a huge uploads directory can't flood the run. XML files
+	 * that aren't WordPress exports don't count toward it, and plugin and theme folders, where most of the
+	 * noise is, are listed last, so the cap cuts those before a leftover export elsewhere.
 	 *
 	 * @var int
 	 */
-	public const MAX_FILES = 5000;
+	public const MAX_FILES = 20000;
 
 	/**
 	 * The most files checked over HTTP per site. The riskiest are checked first.
@@ -107,6 +109,14 @@ final class Exposed_Files {
 	private const PRUNED_PATHS = array( './wp-content/cache', './wp-content/boost-cache', './wp-content/et-cache', './wp-content/litespeed' );
 
 	/**
+	 * Code folders, listed after the rest of the site. They ship schema files, sample data and
+	 * translations, nearly all of it noise, so they would otherwise use up the cap first.
+	 *
+	 * @var string[]
+	 */
+	private const CODE_DIRECTORIES = array( './wp-content/plugins', './wp-content/mu-plugins', './wp-content/themes' );
+
+	/**
 	 * Files that are public by design or hold nothing private, with the reason.
 	 *
 	 * @var array<string, string>
@@ -172,8 +182,11 @@ final class Exposed_Files {
 	 *   ROOT=<dir>                         the web root it listed
 	 *   F=<wxr|->\t<size>\t<mtime>\t<path>  a matching file, path relative to the web root
 	 *   TOTAL=<n>                          how many files matched before the cap
+	 *   XML_SKIPPED=<n>                    how many XML files went unread, past the cap (only when some did)
 	 *
-	 * XML files are only reported when their first 4 KB look like a WordPress export.
+	 * XML files are only reported, and counted toward the cap, when their first 4 KB look like a WordPress
+	 * export. Only the first MAX_FILES XML files are read, so a site full of them can't run past the SSH
+	 * timeout. Plugin and theme folders are listed after the rest of the site.
 	 *
 	 * @return  string
 	 */
@@ -185,37 +198,65 @@ for d in /srv/htdocs htdocs /htdocs; do if [ -d "$d/wp-content" ]; then ROOT="$d
 [ -z "$ROOT" ] && exit 0
 cd "$ROOT" || exit 0
 echo "ROOT=$ROOT"
-find . \( -type d \( {PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n' 2>/dev/null \
-	| awk -v max={MAX} 'NR <= max { print } END { print "TOTAL=" NR }' \
-	| while IFS= read -r line; do
-		case "$line" in
-			TOTAL=*) echo "$line" ;;
-			*)
-				p="${line#*	*	}"
-				case "$p" in
-					*.[xX][mM][lL])
-						if head -c 4096 -- "$p" 2>/dev/null | grep -qiE 'wxr_version|wordpress\.org/export'; then echo "F=wxr	$line"; fi ;;
-					*) echo "F=-	$line" ;;
-				esac ;;
-		esac
+{
+	find . \( -type d \( {PRUNE} -o {CODE_PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n'
+	for d in {CODE}; do
+		[ -d "$d" ] && find "$d" \( -type d \( {PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n'
 	done
+} 2>/dev/null \
+	| { xml=0; while IFS= read -r line; do
+		p="${line#*	*	}"
+		case "$p" in
+			*.[xX][mM][lL])
+				xml=$((xml + 1))
+				[ "$xml" -gt {MAX} ] && continue
+				if head -c 4096 -- "$p" 2>/dev/null | grep -qiE 'wxr_version|wordpress\.org/export'; then echo "F=wxr	$line"; fi ;;
+			*) echo "F=-	$line" ;;
+		esac
+	done; [ "$xml" -gt {MAX} ] && echo "XML_SKIPPED=$((xml - {MAX}))"; } \
+	| awk -v max={MAX} '/^F=/ { if (++n <= max) print; next } { print } END { print "TOTAL=" n + 0 }'
 SH;
 		// phpcs:enable WordPress.WP.CapitalPDangit.MisspelledInText
 
 		return \strtr(
 			$script,
 			array(
-				'{PRUNE}' => \implode(
+				'{PRUNE}'      => \implode(
 					' -o ',
 					\array_merge(
 						\array_map( static fn( string $name ) => '-name ' . \escapeshellarg( $name ), self::PRUNED_DIRECTORIES ),
 						\array_map( static fn( string $path ) => '-path ' . \escapeshellarg( $path ), self::PRUNED_PATHS )
 					)
 				),
-				'{NAMES}' => \implode( ' -o ', \array_map( static fn( string $name ) => '-iname ' . \escapeshellarg( $name ), self::NAME_PATTERNS ) ),
-				'{MAX}'   => (string) self::MAX_FILES,
+				'{CODE_PRUNE}' => \implode( ' -o ', \array_map( static fn( string $path ) => '-path ' . \escapeshellarg( $path ), self::CODE_DIRECTORIES ) ),
+				'{CODE}'       => \implode( ' ', \array_map( 'escapeshellarg', self::CODE_DIRECTORIES ) ),
+				'{NAMES}'      => \implode( ' -o ', \array_map( static fn( string $name ) => '-iname ' . \escapeshellarg( $name ), self::NAME_PATTERNS ) ),
+				'{MAX}'        => (string) self::MAX_FILES,
 			)
 		);
+	}
+
+	/**
+	 * What the script could not look at, ready to append to a note, or an empty string when it looked at
+	 * everything. Either way the site can't be called clean.
+	 *
+	 * @param   array<string, string[]> $tags The script's output, by tag.
+	 *
+	 * @return  string
+	 */
+	public static function listing_gaps( array $tags ): string {
+		$total   = (int) ( $tags['TOTAL'][0] ?? 0 );
+		$skipped = (int) ( $tags['XML_SKIPPED'][0] ?? 0 );
+
+		$gaps = array();
+		if ( $total > self::MAX_FILES ) {
+			$gaps[] = 'listing capped at ' . self::MAX_FILES . " of $total matches, so files past the cap were not looked at";
+		}
+		if ( 0 < $skipped ) {
+			$gaps[] = "$skipped XML file(s) past the first " . self::MAX_FILES . ' were not read, so any WordPress exports among them were missed';
+		}
+
+		return empty( $gaps ) ? '' : '; ' . \implode( '; ', $gaps );
 	}
 
 	/**
