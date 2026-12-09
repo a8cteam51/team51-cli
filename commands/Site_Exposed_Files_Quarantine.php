@@ -378,8 +378,7 @@ final class Site_Exposed_Files_Quarantine extends Abstract_Fleet_Command {
 	 */
 	private function find_public_files( SSH2 $ssh, string $base ): array {
 		$tags   = $this->parse_tagged( $this->exec( $ssh, Exposed_Files::scan_script() )['output'] );
-		$total  = (int) ( $tags['TOTAL'][0] ?? 0 );
-		$capped = $total > Exposed_Files::MAX_FILES ? '; listing capped at ' . Exposed_Files::MAX_FILES . " of $total matches, so files past the cap were not looked at" : '';
+		$capped = Exposed_Files::listing_gaps( $tags );
 
 		// Files the quarantine refuses, such as logs inside plugins, would only show up as failures.
 		$files = Exposed_Files::classify( $tags['F'] ?? array() );

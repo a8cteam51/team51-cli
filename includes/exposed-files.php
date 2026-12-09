@@ -182,9 +182,11 @@ final class Exposed_Files {
 	 *   ROOT=<dir>                         the web root it listed
 	 *   F=<wxr|->\t<size>\t<mtime>\t<path>  a matching file, path relative to the web root
 	 *   TOTAL=<n>                          how many files matched before the cap
+	 *   XML_SKIPPED=<n>                    how many XML files went unread, past the cap (only when some did)
 	 *
 	 * XML files are only reported, and counted toward the cap, when their first 4 KB look like a WordPress
-	 * export. Plugin and theme folders are listed after the rest of the site.
+	 * export. Only the first MAX_FILES XML files are read, so a site full of them can't run past the SSH
+	 * timeout. Plugin and theme folders are listed after the rest of the site.
 	 *
 	 * @return  string
 	 */
@@ -202,15 +204,17 @@ echo "ROOT=$ROOT"
 		[ -d "$d" ] && find "$d" \( -type d \( {PRUNE} \) -prune \) -o -type f \( {NAMES} \) -printf '%s\t%T@\t%p\n'
 	done
 } 2>/dev/null \
-	| while IFS= read -r line; do
+	| { xml=0; while IFS= read -r line; do
 		p="${line#*	*	}"
 		case "$p" in
 			*.[xX][mM][lL])
+				xml=$((xml + 1))
+				[ "$xml" -gt {MAX} ] && continue
 				if head -c 4096 -- "$p" 2>/dev/null | grep -qiE 'wxr_version|wordpress\.org/export'; then echo "F=wxr	$line"; fi ;;
 			*) echo "F=-	$line" ;;
 		esac
-	done \
-	| awk -v max={MAX} 'NR <= max { print } END { print "TOTAL=" NR }'
+	done; [ "$xml" -gt {MAX} ] && echo "XML_SKIPPED=$((xml - {MAX}))"; } \
+	| awk -v max={MAX} '/^F=/ { if (++n <= max) print; next } { print } END { print "TOTAL=" n + 0 }'
 SH;
 		// phpcs:enable WordPress.WP.CapitalPDangit.MisspelledInText
 
@@ -230,6 +234,29 @@ SH;
 				'{MAX}'        => (string) self::MAX_FILES,
 			)
 		);
+	}
+
+	/**
+	 * What the script could not look at, ready to append to a note, or an empty string when it looked at
+	 * everything. Either way the site can't be called clean.
+	 *
+	 * @param   array<string, string[]> $tags The script's output, by tag.
+	 *
+	 * @return  string
+	 */
+	public static function listing_gaps( array $tags ): string {
+		$total   = (int) ( $tags['TOTAL'][0] ?? 0 );
+		$skipped = (int) ( $tags['XML_SKIPPED'][0] ?? 0 );
+
+		$gaps = array();
+		if ( $total > self::MAX_FILES ) {
+			$gaps[] = 'listing capped at ' . self::MAX_FILES . " of $total matches, so files past the cap were not looked at";
+		}
+		if ( 0 < $skipped ) {
+			$gaps[] = "$skipped XML file(s) past the first " . self::MAX_FILES . ' were not read, so any WordPress exports among them were missed';
+		}
+
+		return empty( $gaps ) ? '' : '; ' . \implode( '; ', $gaps );
 	}
 
 	/**

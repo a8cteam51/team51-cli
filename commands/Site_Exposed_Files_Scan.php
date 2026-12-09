@@ -221,8 +221,7 @@ final class Site_Exposed_Files_Scan extends Abstract_Fleet_Command {
 		}
 
 		$files  = Exposed_Files::classify( $tags['F'] ?? array() );
-		$total  = (int) ( $tags['TOTAL'][0] ?? \count( $files ) );
-		$capped = $total > Exposed_Files::MAX_FILES ? '; listing capped at ' . Exposed_Files::MAX_FILES . " of $total matches, so files past the cap were not looked at" : '';
+		$capped = Exposed_Files::listing_gaps( $tags );
 		if ( empty( $files ) ) {
 			return array(
 				'status'  => '' === $capped ? 'clean' : 'unconfirmed',
