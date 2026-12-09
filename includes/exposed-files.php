@@ -164,10 +164,11 @@ final class Exposed_Files {
 
 	/**
 	 * The name WordPress.com gives an export download: `<site>.wordpress.com-YYYY-MM-DD-HH_MM_SS-<hash>.zip`.
+	 * Anything may follow the timestamp, so copies renamed on download (`… (1).zip`, `…-1.zip`) still match.
 	 *
 	 * @var string
 	 */
-	private const WPCOM_EXPORT_NAME = '/\.wordpress\.com-\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}(-[a-z0-9]+)?\.zip$/i';
+	private const WPCOM_EXPORT_NAME = '/\.wordpress\.com-\d{4}-\d{2}-\d{2}-\d{2}_\d{2}_\d{2}.*\.zip$/i';
 
 	// endregion
 
