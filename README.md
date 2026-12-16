@@ -178,6 +178,16 @@ The OpenAI models that you can use depend on your sign-in. To see your list, run
 
 Before your first OpenAI review, the CLI asks you to confirm that your account is on a paid plan. Enterprise plans count as paid. Local reviews are slow: test reviews took 30 to 40 minutes.
 
+### Create a partner hub
+
+`spacefast:create-partner-hub` creates a partner hub: a Space in the team-51 Spacefast team that builds the shared hub app in `a8cteam51/partner-hubs` from `trunk`. The partner's name becomes the Space's `HUB_PARTNER` variable.
+
+```bash
+team51 spacefast:create-partner-hub <slug> "<Partner name>"
+```
+
+It works through OpsOasis, which holds the team-51 Spacefast connection, so it needs no Spacefast login. The Space starts with the team's default access. Sharing a hub with the partner is a separate step. If a run stops part way, run it again with the same arguments to finish. It refuses a slug that belongs to another Space or to another partner's hub.
+
 ### Conventions around defaults
 
 If you run a command without any arguments, the CLI will ask you for the necessary information. Most of the time, a reasonable default will be provided, and you can just hit `Enter` to accept it.

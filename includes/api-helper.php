@@ -71,6 +71,20 @@ final class API_Helper {
 	}
 
 	/**
+	 * Calls a given Spacefast endpoint and returns the response.
+	 *
+	 * @param   string $endpoint     The endpoint to call.
+	 * @param   string $method       The HTTP method to use. One of 'GET', 'POST', 'PUT', 'DELETE'.
+	 * @param   mixed  $body         The body to send with the request.
+	 * @param   int[]  $quiet_errors HTTP statuses the caller handles, which are not printed as errors.
+	 *
+	 * @return  stdClass|stdClass[]|true|null
+	 */
+	public static function make_spacefast_request( string $endpoint, string $method = 'GET', mixed $body = null, array $quiet_errors = array() ): stdClass|array|true|null {
+		return self::make_request( self::get_request_base_url() . "spacefast/v1/$endpoint", $method, $body, $quiet_errors );
+	}
+
+	/**
 	 * Calls a given WPCOM endpoint and returns the response.
 	 *
 	 * @param   string $endpoint The endpoint to call.
