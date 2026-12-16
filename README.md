@@ -186,7 +186,7 @@ Before your first OpenAI review, the CLI asks you to confirm that your account i
 team51 spacefast:create-partner-hub <slug> "<Partner name>"
 ```
 
-The command needs the Spacefast CLI (`sf`). Sign in with `sf login` to an account in the team-51 team. The Space starts with the team's default access. Sharing a hub with the partner is a separate step. If a run stops part way, run it again with the same arguments to finish. It refuses a slug that belongs to another Space or to another partner's hub.
+It works through OpsOasis, which holds the team-51 Spacefast connection, so it needs no Spacefast login. The Space starts with the team's default access. Sharing a hub with the partner is a separate step. If a run stops part way, run it again with the same arguments to finish. It refuses a slug that belongs to another Space or to another partner's hub.
 
 ### Conventions around defaults
 

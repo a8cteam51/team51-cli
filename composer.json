@@ -49,6 +49,7 @@
       "includes/functions-pressable.php",
       "includes/functions-pressable-deployignore.php",
       "includes/functions-safety-net.php",
+      "includes/functions-spacefast.php",
       "includes/functions-wporg.php",
       "includes/functions-wpcom.php",
       "includes/parallel-process.php",
