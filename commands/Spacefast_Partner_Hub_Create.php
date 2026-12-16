@@ -4,6 +4,7 @@ namespace WPCOMSpecialProjects\CLI\Command;
 
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -72,7 +73,7 @@ final class Spacefast_Partner_Hub_Create extends Command {
 			->setHelp(
 				'Use this command to create a partner hub: a Space in the team-51 Spacefast team that builds the shared hub app (app/ in a8cteam51/partner-hubs) from trunk, with the partner\'s name as its HUB_PARTNER variable. Every hub runs the same code, so a merge to trunk updates them all.'
 				. \PHP_EOL . \PHP_EOL . 'The Space starts with the team\'s default access. Sharing it with the partner is a separate step.'
-				. \PHP_EOL . \PHP_EOL . 'If a run stops part way, run it again with the same arguments to finish. It only finishes a Space that already has HUB_PARTNER, so it can\'t take over another Space with the same slug.'
+				. \PHP_EOL . \PHP_EOL . 'If a run stops part way, run it again with the same arguments to finish. It only finishes a Space whose HUB_PARTNER is already the same partner, so it can\'t take over another Space or another partner\'s hub.'
 				. \PHP_EOL . \PHP_EOL . 'It needs the Spacefast CLI (`sf`), signed in with access to the team-51 team, and a Spacefast GitHub connection that can read a8cteam51/partner-hubs.'
 			);
 
@@ -100,7 +101,7 @@ final class Spacefast_Partner_Hub_Create extends Command {
 	 * {@inheritDoc}
 	 */
 	protected function interact( InputInterface $input, OutputInterface $output ): void {
-		$question = new ConfirmationQuestion( "<question>Are you sure you want to create the partner hub $this->slug.space.fast for $this->partner in the " . self::TEAM . ' Spacefast team? [y/N]</question> ', false );
+		$question = new ConfirmationQuestion( "<question>Are you sure you want to create the partner hub $this->slug.space.fast for " . OutputFormatter::escape( $this->partner ) . ' in the ' . self::TEAM . ' Spacefast team? [y/N]</question> ', false );
 		if ( true !== $this->getHelper( 'question' )->ask( $input, $output, $question ) ) {
 			$output->writeln( '<comment>Command aborted by user.</comment>' );
 			exit( 2 );
@@ -123,12 +124,18 @@ final class Spacefast_Partner_Hub_Create extends Command {
 		// Look for the Space first: a rerun finishes a hub that a stopped run left half made.
 		$existing = $this->run_sf( array_merge( array( 'share', 'show' ), $space ) );
 		if ( null === $existing['error'] ) {
-			$variables = $this->run_sf( array_merge( array( 'env', 'list' ), $space ) );
+			// HUB_PARTNER isn't secret, so its value can be read back.
+			$variables = $this->run_sf( array_merge( array( 'env', 'list', '--show-values' ), $space ) );
 			if ( null !== $variables['error'] ) {
 				return $this->fail( $output, "Could not read the variables of $this->slug", $variables['error'] );
 			}
-			if ( ! \in_array( 'HUB_PARTNER', \array_column( $variables['data']['variables'] ?? array(), 'name' ), true ) ) {
+			$current = \array_column( $variables['data']['variables'] ?? array(), 'value', 'name' )['HUB_PARTNER'] ?? null;
+			if ( null === $current ) {
 				$output->writeln( "<error>$this->slug already exists and isn't a partner hub. Choose another slug.</error>" );
+				return Command::FAILURE;
+			}
+			if ( $current !== $this->partner ) {
+				$output->writeln( "<error>$this->slug is already the hub for " . OutputFormatter::escape( (string) $current ) . '. Choose another slug.</error>' );
 				return Command::FAILURE;
 			}
 			$output->writeln( "<comment>$this->slug already exists. Finishing its setup.</comment>" );
