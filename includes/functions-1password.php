@@ -64,7 +64,8 @@ function list_1password_items( array $flags = array(), array $global_flags = arr
 /**
  * Filters 1Password items based on a given search function.
  *
- * @param   callable $search_func  The function to use to search for the item. Must resolve to true for a valid item and false otherwise.
+ * @param   callable $search_func  The function to use to search for the item. Must resolve to true for a valid item, false otherwise, and
+ *                                 null if it could not tell, which fails the whole search.
  * @param   array    $flags        The flags to filter the results by.
  * @param   array    $global_flags The global flags to pass to the command.
  *
@@ -83,8 +84,20 @@ function search_1password_items( callable $search_func, array $flags = array(), 
 		}
 	}
 
-	// Search through the cached list for matching items.
-	return array_filter( $op_items[ $flags_hash ], $search_func );
+	// Search through the cached list for matching items. An item that could not be checked may be the one the caller
+	// is looking for, so the search fails rather than reporting it as missing.
+	$matches = array();
+	foreach ( $op_items[ $flags_hash ] as $key => $op_item ) {
+		$is_match = $search_func( $op_item );
+		if ( is_null( $is_match ) ) {
+			return null;
+		}
+		if ( $is_match ) {
+			$matches[ $key ] = $op_item;
+		}
+	}
+
+	return $matches;
 }
 
 /**
