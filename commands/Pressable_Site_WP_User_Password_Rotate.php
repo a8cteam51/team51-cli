@@ -332,21 +332,30 @@ final class Pressable_Site_WP_User_Password_Rotate extends Command {
 	}
 
 	/**
-	 * Returns true if the given 1Password login entry matches the given site.
+	 * Returns true if the given 1Password login entry matches the given site, and null if the entry could not be read.
 	 *
 	 * @param   object      $op_login The 1Password login entry.
 	 * @param   string      $site_url The site URL.
 	 * @param   string|null $username The username of the WP user, if known.
 	 *
-	 * @return  boolean
+	 * @return  boolean|null
 	 */
-	private function match_1password_login_entry( object $op_login, string $site_url, ?string $username ): bool {
+	private function match_1password_login_entry( object $op_login, string $site_url, ?string $username ): ?bool {
 		$result = false;
 
 		if ( true === is_1password_item_url_match( $op_login, $site_url ) ) {
-			$op_username = get_1password_item( $op_login->id, array( 'fields' => 'label=username' ) );
-			if ( ! empty( $op_username ) && \property_exists( $op_username, 'value' ) ) {
-				$op_username = \trim( $op_username->value );
+			// The whole item is read, not just its username, so that null only ever means the lookup failed.
+			$op_item = get_1password_item( $op_login->id );
+			if ( \is_null( $op_item ) ) {
+				return null;
+			}
+
+			$op_username = null;
+			foreach ( $op_item->fields ?? array() as $op_field ) {
+				if ( 'username' === ( $op_field->label ?? null ) ) {
+					$op_username = \trim( $op_field->value ?? '' );
+					break;
+				}
 			}
 
 			if ( ! empty( $op_username ) ) {
