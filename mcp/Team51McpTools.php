@@ -144,7 +144,7 @@ final class Team51McpTools {
 	 */
 	private static function with_clone_timeout_warning( array $result ): array {
 		if ( ! empty( $result['timed_out'] ) ) {
-			$result['warning'] = 'The copy may already exist without Safety Net installed or confirmed. Treat it as holding unscrubbed production data until it has been checked.';
+			$result['warning'] = 'The copy may already exist without Safety Net installed or confirmed. Treat it as holding unscrubbed production data until it has been checked. A 000-copy-guard-*.php file may also be left in wp-content/mu-plugins on the source site, where it does nothing and can be deleted, and on the copy, where it holds scheduled jobs and email for up to 24 hours.';
 		}
 
 		return $result;

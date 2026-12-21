@@ -11,6 +11,18 @@ const SAFETY_NET_LATEST_RELEASE_URL = 'https://github.com/a8cteam51/safety-net/r
 
 const SAFETY_NET_STATUS_ENDPOINT_SINCE = '1.6.0';
 
+const SAFETY_NET_STATE_OPTIONS = array(
+	'options_scrubbed',
+	'plugins_deactivated',
+	'gateway_plugins_deactivated',
+	'gateway_plugins_pending',
+	'data_deleted',
+	'data_kept',
+	'kept_users_max_id',
+	'transients_deleted',
+	'webhooks_disabled',
+);
+
 // endregion
 
 // region API
@@ -696,6 +708,47 @@ function maybe_set_safety_net_environment_type( callable $run_wp_cli, callable $
 
 	$output->writeln( '<fg=green;options=bold>Set WP_ENVIRONMENT_TYPE to development. It was ' . \Symfony\Component\Console\Formatter\OutputFormatter::escape( $before ) . '.</>' );
 	return null;
+}
+
+/**
+ * Clears the record of a finished scrub that a clone copied from its source site, so that Safety Net scrubs the clone.
+ *
+ * A site that was itself a clone once carries that record, and Safety Net does not scrub again while it is there.
+ *
+ * @param   SSH2    $ssh_connection The SSH connection to the clone.
+ * @param   string  $table_prefix   The clone's database table prefix.
+ * @param   integer $cleared        How many records were cleared so far. Pass the same variable on a retry.
+ *
+ * @return  true|null  Null if the records could not be read or cleared.
+ */
+function clear_copied_safety_net_state( SSH2 $ssh_connection, string $table_prefix, int &$cleared ): true|null {
+	$wp    = "cd '" . get_ssh_site_root_path( $ssh_connection ) . "' && wp";
+	$names = "'safety_net_" . implode( "','safety_net_", SAFETY_NET_STATE_OPTIONS ) . "'";
+	$where = "FROM {$table_prefix}options WHERE option_name IN ($names)";
+	$count = static function () use ( $ssh_connection, $wp, $where ): ?int {
+		$reply = $ssh_connection->exec( "$wp db query \"SELECT CONCAT('STATE:', COUNT(*), ':') $where\" --skip-column-names 2>&1" );
+		return is_string( $reply ) && 1 === preg_match( '/^STATE:(\d+):/m', $reply, $matches ) ? (int) $matches[1] : null;
+	};
+
+	$found = $count();
+	if ( is_null( $found ) ) {
+		return null;
+	}
+	if ( 0 < $found ) {
+		$cleared += $found;
+		$ssh_connection->exec( "$wp db query \"DELETE $where\"" );
+		if ( 0 !== $count() ) {
+			return null;
+		}
+	}
+	if ( 0 === $cleared ) {
+		return true;
+	}
+
+	// The object cache keeps serving the deleted options until it is flushed.
+	$ssh_connection->exec( "$wp cache flush" );
+
+	return 0 === $ssh_connection->getExitStatus() ? true : null;
 }
 
 /**

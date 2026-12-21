@@ -48,16 +48,18 @@ team51-cli/
 │   ├── connection-helper-wpcom.php
 │   ├── functions.php            # Core helpers (console, input, process)
 │   ├── functions-*.php           # Service-specific (1password, deployhq, github, jetpack, pressable, wporg, wpcom)
+│   ├── functions-copy-guard.php # Holds scheduled jobs and email on a clone until Safety Net has scrubbed it; written to the source before cloning
 │   ├── functions-pressable-deployignore.php # Pressable's .deployignore matching, the allowlist block and its checks; wp-content listing and snapshots over SSH; the pre-connect check
 │   ├── parallel-process.php
 │   ├── poseidon-review-drivers.php # Model providers for poseidon:pr-review (Anthropic, OpenAI through Codex, LM Studio) and their setup instructions
 │   ├── autocomplete-trait.php
 │   ├── export-trait.php         # --export / --export-format / --export-exclude for commands that output a table
+│   ├── copy-guard-trait.php    # Runs a clone with the copy guard on it; used by both clone-site commands
 │   ├── terminal-question-helper.php # Question helper that discards keys typed before a question (registered in team51-cli.php)
 │   └── enum-site-type.php
 ├── mcp/
 │   └── Team51McpTools.php       # MCP tool definitions (McpTool attribute)
-└── scaffold/            # Files to deploy (load-safety-net.php)
+└── scaffold/            # Files to deploy (load-safety-net.php, copy-guard.php)
 ```
 
 ---

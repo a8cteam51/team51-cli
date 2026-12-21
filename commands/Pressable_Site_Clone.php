@@ -4,6 +4,7 @@ namespace WPCOMSpecialProjects\CLI\Command;
 
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Command\SignalableCommandInterface;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -12,13 +13,15 @@ use Symfony\Component\Console\Question\ChoiceQuestion;
 use Symfony\Component\Console\Question\ConfirmationQuestion;
 use Symfony\Component\Console\Question\Question;
 use WPCOMSpecialProjects\CLI\Helper\AutocompleteTrait;
+use WPCOMSpecialProjects\CLI\Helper\CopyGuardTrait;
 
 /**
  * Creates a development clone of an existing Pressable site.
  */
 #[AsCommand( name: 'pressable:clone-site', aliases: array( 'pressable:create-development-site' ) )]
-final class Pressable_Site_Clone extends Command {
+final class Pressable_Site_Clone extends Command implements SignalableCommandInterface {
 	use AutocompleteTrait;
+	use CopyGuardTrait;
 
 	// region FIELDS AND CONSTANTS
 
@@ -122,7 +125,7 @@ final class Pressable_Site_Clone extends Command {
 	 */
 	protected function configure(): void {
 		$this->setDescription( 'Creates a development clone of an existing Pressable site.' )
-			->setHelp( 'Use this command to create a development clone of an existing Pressable site. The clone deploys the way the site does: a site that deploys through Pressable\'s GitHub integration gets a clone connected to the branch, which is created from the site\'s branch when missing; a site that deploys through DeployHQ gets a clone with a DeployHQ server.' );
+			->setHelp( 'Use this command to create a development clone of an existing Pressable site. The clone deploys the way the site does: a site that deploys through Pressable\'s GitHub integration gets a clone connected to the branch, which is created from the site\'s branch when missing; a site that deploys through DeployHQ gets a clone with a DeployHQ server. While the clone is created, a small mu-plugin is added to the site and removed again: it does nothing there, and holds scheduled jobs and email on the clone until Safety Net has scrubbed it.' );
 
 		$this->addArgument( 'site', InputArgument::REQUIRED, 'The site to clone.' )
 			->addArgument( 'label', InputArgument::OPTIONAL, 'The suffix to append to the site name. Defaults to `development`.' )
@@ -251,18 +254,15 @@ final class Pressable_Site_Clone extends Command {
 	 * @noinspection PhpUnhandledExceptionInspection
 	 */
 	protected function execute( InputInterface $input, OutputInterface $output ): int {
-		$created_site = null;
-		$status       = Command::FAILURE;
-
-		try {
-			$status = $this->run_clone( $input, $output, $created_site );
-		} finally {
-			if ( Command::SUCCESS !== $status && ! \is_null( $created_site ) ) {
-				print_failed_clone_cleanup( $output, 'pressable', (string) $created_site->id, $created_site->url, $created_site->safety_net_confirmed );
+		return $this->run_with_copy_guard(
+			$output,
+			'pressable',
+			(string) $this->site->id,
+			$this->site->url,
+			function ( ?\stdClass &$created_site ) use ( $input, $output ): int {
+				return $this->run_clone( $input, $output, $created_site );
 			}
-		}
-
-		return $status;
+		);
 	}
 
 	/**
@@ -287,6 +287,10 @@ final class Pressable_Site_Clone extends Command {
 
 		$repo_text = $this->gh_repo_branch ? "and connect it to the branch `$this->gh_repo_branch` of {$this->gh_repository->full_name}" : 'without connecting it to a GitHub repository';
 		$output->writeln( "<fg=magenta;options=bold>Creating a development clone with the suffix `$this->label` of the Pressable site {$this->site->displayName} (ID {$this->site->id}, URL {$this->site->url}) in the $this->datacenter datacenter $repo_text.</>" );
+
+		if ( ! $this->skip_safety_net && ! $this->add_copy_guard_or_confirm( $input, $output ) ) {
+			return Command::FAILURE;
+		}
 
 		// Create the site and wait for it to be deployed+cloned.
 		$site_clone = create_pressable_site_clone( $this->site->id, "$this->site_root_name-$this->label", $this->datacenter );
@@ -315,6 +319,8 @@ final class Pressable_Site_Clone extends Command {
 
 		$created_site->url = (string) ( $site_clone->url ?? $created_site->url );
 
+		$this->remove_source_copy_guard( $output );
+
 		// A clone does not always inherit the concierge collaborator, and without it every SSH and SFTP
 		// connection below fails with `SFTP user not found.`
 		if ( ! \Pressable_Connection_Helper::ensure_sftp_user( $site_clone->id ) ) {
@@ -326,6 +332,7 @@ final class Pressable_Site_Clone extends Command {
 		// pass - so cutting it short here would strand a clone that was moments from being reachable, holding
 		// unscrubbed production data. The reason is already on screen; the budget is the safety margin.
 		wait_on_pressable_site_ssh( $site_clone->id, $output )?->disconnect();
+		$this->ensure_clone_copy_guard( (string) $site_clone->id, $output );
 
 		// Must run before anything loads WordPress on the clone - the password rotation's WP-CLI fallback below
 		// does - because Safety Net's first run there decides whether the data is kept or deleted.
@@ -344,14 +351,6 @@ final class Pressable_Site_Clone extends Command {
 			$output
 		);
 
-		// Run a few commands to set up the site.
-		$rotate_status = run_app_command_safely(
-			Pressable_Site_WP_User_Password_Rotate::getDefaultName(),
-			array(
-				'site'   => $site_clone->id,
-				'--user' => 'concierge@wordpress.com',
-			)
-		);
 		run_pressable_site_wp_cli_command( $site_clone->id, 'config set WP_ENVIRONMENT_TYPE development --type=constant' );
 
 		// This constant is what makes Safety Net treat the clone as non-production and scrub it, so its
@@ -360,12 +359,25 @@ final class Pressable_Site_Clone extends Command {
 		$environment_output = (string) ( $GLOBALS['wp_cli_output'] ?? '' );
 		$environment_set    = ! is_wp_cli_error_output( $environment_output ) && is_wp_cli_success_output( $environment_output );
 
+		$table_prefix  = $this->get_table_prefix( (string) $site_clone->id );
+		$state_cleared = true;
+
 		if ( $this->skip_safety_net ) {
 			$output->writeln( '<comment>Skipping the installation of SafetyNet as a mu-plugin.</comment>' );
 		} else {
+			$state_cleared = $this->clear_copied_safety_net_state( (string) $site_clone->id, $table_prefix, $output );
+
 			// The host can close a connection left idle since the SSH wait, so each attempt opens its own.
 			install_safety_net_with_retries( static fn() => \Pressable_Connection_Helper::get_ssh_connection( (string) $site_clone->id ), $output );
 		}
+
+		$rotate_status = run_app_command_safely(
+			Pressable_Site_WP_User_Password_Rotate::getDefaultName(),
+			array(
+				'site'   => $site_clone->id,
+				'--user' => 'concierge@wordpress.com',
+			)
+		);
 
 		$connect_problem = null;
 		if ( ! \is_null( $this->deployhq_project ) ) {
@@ -385,8 +397,7 @@ final class Pressable_Site_Clone extends Command {
 
 		// Done last because it seems to cause issues sometimes with the connection breaking off.
 		// The bare source domain also matches admin emails, so the users tables are skipped by name: escapeshellcmd breaks a `*` glob.
-		$table_prefix = $this->get_table_prefix( $site_clone );
-		$skip_users   = \is_null( $table_prefix ) ? '' : " --skip-tables={$table_prefix}users,{$table_prefix}usermeta";
+		$skip_users = \is_null( $table_prefix ) ? '' : " --skip-tables={$table_prefix}users,{$table_prefix}usermeta";
 		run_pressable_site_wp_cli_command( $site_clone->id, "search-replace {$this->site->url} $site_clone->url$skip_users" );
 		run_pressable_site_wp_cli_command( $site_clone->id, 'cache flush' );
 
@@ -427,6 +438,12 @@ final class Pressable_Site_Clone extends Command {
 			problem: $safety_net_problem
 		);
 
+		// With an old record of a scrub still there, the clone reports itself safe whether or not it was scrubbed.
+		if ( ! $state_cleared && true === $safety_net_installed ) {
+			$safety_net_installed = null;
+			$safety_net_problem   = 'Safety Net reports the clone as scrubbed, but that report may have been copied from the source site.';
+		}
+
 		// Repeated here because the banner of the failed keep request has long scrolled away, and the run would
 		// otherwise end without saying that the data was not kept as asked.
 		if ( $this->keep_data && ! $keep_data_applied ) {
@@ -454,6 +471,10 @@ final class Pressable_Site_Clone extends Command {
 			$output->writeln( '<error>    Treat the clone as holding unscrubbed production data until you have checked it.</error>' );
 			$output->writeln( '<error>════════════════════════════════════════════════════════════════</error>' );
 			return Command::FAILURE;
+		}
+
+		if ( ! $this->skip_safety_net ) {
+			$this->remove_clone_copy_guards( (string) $site_clone->id, $output );
 		}
 
 		if ( $expect_kept_data ) {
@@ -626,28 +647,6 @@ final class Pressable_Site_Clone extends Command {
 		$branches = get_github_repository_branches( $this->gh_repository->name );
 
 		return \is_null( $branches ) ? null : \in_array( $this->gh_repo_branch, \array_column( $branches, 'name' ), true );
-	}
-
-	/**
-	 * Returns the clone's database table prefix.
-	 *
-	 * @param   \stdClass $site_clone The clone to ask.
-	 *
-	 * @return  string|null Null when WP-CLI does not report one.
-	 */
-	private function get_table_prefix( \stdClass $site_clone ): ?string {
-		try {
-			if ( Command::SUCCESS !== run_pressable_site_wp_cli_command( $site_clone->id, 'db prefix', true ) ) {
-				return null;
-			}
-		} catch ( \Throwable ) {
-			return null;
-		}
-
-		$output_lines = \preg_split( '/\R/', \trim( (string) ( $GLOBALS['wp_cli_output'] ?? '' ) ) );
-		$table_prefix = \end( $output_lines );
-
-		return 1 === \preg_match( '/^\w+$/', $table_prefix ) ? $table_prefix : null;
 	}
 
 	/**
