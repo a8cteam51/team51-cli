@@ -54,6 +54,7 @@ team51-cli/
 │   ├── poseidon-review-drivers.php # Model providers for poseidon:pr-review (Anthropic, OpenAI through Codex, LM Studio) and their setup instructions
 │   ├── autocomplete-trait.php
 │   ├── export-trait.php         # --export / --export-format / --export-exclude for commands that output a table
+│   ├── copy-guard-trait.php    # Runs a clone with the copy guard on it; used by both clone-site commands
 │   ├── terminal-question-helper.php # Question helper that discards keys typed before a question (registered in team51-cli.php)
 │   └── enum-site-type.php
 ├── mcp/

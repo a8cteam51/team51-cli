@@ -2,8 +2,10 @@
 
 namespace WPCOMSpecialProjects\CLI\Command;
 
+use phpseclib3\Net\SSH2;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Command\SignalableCommandInterface;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -12,13 +14,15 @@ use Symfony\Component\Console\Question\ChoiceQuestion;
 use Symfony\Component\Console\Question\ConfirmationQuestion;
 use Symfony\Component\Console\Question\Question;
 use WPCOMSpecialProjects\CLI\Helper\AutocompleteTrait;
+use WPCOMSpecialProjects\CLI\Helper\CopyGuardTrait;
 
 /**
  * Creates a new staging site for a WPCOM site.
  */
 #[AsCommand( name: 'wpcom:clone-site' )]
-final class WPCOM_Site_Clone extends Command {
+final class WPCOM_Site_Clone extends Command implements SignalableCommandInterface {
 	use AutocompleteTrait;
+	use CopyGuardTrait;
 
 	// region FIELDS AND CONSTANTS
 
@@ -174,6 +178,10 @@ final class WPCOM_Site_Clone extends Command {
 	 * {@inheritDoc}
 	 */
 	protected function interact( InputInterface $input, OutputInterface $output ): void {
+		if ( ! $this->skip_safety_net ) {
+			$output->writeln( "<comment>This connects to {$this->site->URL} over SSH, which turns SSH access on if it is off and resets the password of the site's SSH/SFTP user.</comment>" );
+		}
+
 		$repo_query = $this->gh_repo_branch ? "and connect it to the branch `$this->gh_repo_branch` of {$this->gh_repository_name}" : 'without connecting it to a GitHub repository';
 		$question   = new ConfirmationQuestion( "<question>Are you sure you want to create a staging site for the WordPress.com site {$this->site->name} (ID {$this->site->ID}, URL {$this->site->URL}) $repo_query? [y/N]</question> ", false );
 		if ( true !== $this->getHelper( 'question' )->ask( $input, $output, $question ) ) {
@@ -204,29 +212,27 @@ final class WPCOM_Site_Clone extends Command {
 	 * @noinspection PhpUnhandledExceptionInspection
 	 */
 	protected function execute( InputInterface $input, OutputInterface $output ): int {
-		$created_site = null;
-		$status       = Command::FAILURE;
-
-		try {
-			$status = $this->run_clone( $output, $created_site );
-		} finally {
-			if ( Command::SUCCESS !== $status && ! \is_null( $created_site ) ) {
-				print_failed_clone_cleanup( $output, 'wpcom', (string) $created_site->id, $created_site->url, $created_site->safety_net_confirmed );
+		return $this->run_with_copy_guard(
+			$output,
+			'wpcom',
+			(string) $this->site->ID,
+			$this->site->URL,
+			function ( ?\stdClass &$created_site ) use ( $input, $output ): int {
+				return $this->run_clone( $input, $output, $created_site );
 			}
-		}
-
-		return $status;
+		);
 	}
 
 	/**
 	 * Runs the clone.
 	 *
-	 * @param   OutputInterface $output The output object.
+	 * @param   InputInterface  $input         The input object.
+	 * @param   OutputInterface $output        The output object.
 	 * @param   \stdClass|null  $created_site  Set to the clone's ID, URL and Safety Net state as soon as the clone exists.
 	 *
 	 * @return  integer
 	 */
-	private function run_clone( OutputInterface $output, ?\stdClass &$created_site ): int {
+	private function run_clone( InputInterface $input, OutputInterface $output, ?\stdClass &$created_site ): int {
 		if ( empty( list_1password_vaults() ) ) {
 			$output->writeln( '<error>The 1Password CLI is not signed in or not responding, and the staging site needs it to store its concierge password. Sign in with `op signin` and run the command again. Aborting!</error>' );
 			return Command::FAILURE;
@@ -234,6 +240,10 @@ final class WPCOM_Site_Clone extends Command {
 
 		$repo_text = $this->gh_repo_branch ? "and connect it to the branch `$this->gh_repo_branch` of {$this->gh_repository_name}" : 'without connecting it to a GitHub repository';
 		$output->writeln( "<fg=magenta;options=bold>Creating a staging site of the WordPress.com site {$this->site->name} (ID {$this->site->ID}, URL {$this->site->URL}) $repo_text.</>" );
+
+		if ( ! $this->skip_safety_net && ! $this->add_copy_guard_or_confirm( $input, $output ) ) {
+			return Command::FAILURE;
+		}
 
 		// Create the site and wait for it to be deployed+cloned.
 		$staging_site = create_wpcom_staging_site( $this->site->ID );
@@ -262,24 +272,46 @@ final class WPCOM_Site_Clone extends Command {
 			return Command::FAILURE;
 		}
 
-		wait_on_wpcom_site_ssh( $staging_site->id, $output )?->disconnect();
+		$this->remove_source_copy_guard( $output );
 
-		// Must run before anything loads WordPress on the staging site - the site name update and the password
-		// rotation below may - because Safety Net's first run there decides whether the data is kept or deleted.
-		$keep_data_applied = configure_safety_net_keep_data(
-			static function ( string $command ) use ( $staging_site ): string {
-				// An empty reply fails the keep request closed, where a thrown site lookup would skip the cleanup.
-				try {
-					run_wpcom_site_wp_cli_command( $staging_site->id, $command, true );
-				} catch ( \Throwable ) {
-					return '';
-				}
-				return (string) ( $GLOBALS['wp_cli_output'] ?? '' );
-			},
-			$this->keep_data,
-			$this->keep_until,
-			$output
+		wait_on_wpcom_site_ssh( $staging_site->id, $output )?->disconnect();
+		$this->ensure_clone_copy_guard( (string) $staging_site->id, $output );
+
+		// Sent over SSH because the WP-CLI command looks the site up first, which can fail until its Jetpack token is
+		// regenerated below. An empty reply counts as a failure everywhere it is read.
+		$run_wp_cli = static fn( string $command ): string => (string) run_on_site_ssh(
+			'wpcom',
+			(string) $staging_site->id,
+			static function ( SSH2 $ssh_connection ) use ( $command ): ?string {
+				$ssh_connection->setTimeout( 0 ); // A search-replace can take long.
+				$root_path = get_ssh_site_root_path( $ssh_connection );
+				$reply     = $ssh_connection->exec( "cd '$root_path' && wp " . \escapeshellcmd( $command ) );
+				return \is_string( $reply ) ? $reply : null;
+			}
 		);
+
+		// Must run before Safety Net is installed, because its first run decides whether the data is kept or deleted.
+		$keep_data_applied = configure_safety_net_keep_data( $run_wp_cli, $this->keep_data, $this->keep_until, $output );
+
+		// This constant is what makes Safety Net treat the site as non-production and scrub it.
+		$environment_set = is_wp_cli_success_output( $run_wp_cli( 'config set WP_ENVIRONMENT_TYPE development --type=constant' ) );
+
+		// Safety Net only spares the Jetpack connection of a site that already answers on its staging address.
+		$output->writeln( "<comment>Replacing {$this->site->URL} with $staging_site_https_url in the staging site's database.</comment>" );
+		if ( ! is_wp_cli_success_output( $run_wp_cli( "search-replace {$this->site->URL} $staging_site_https_url" ) ) ) {
+			$output->writeln( '<error>Could not confirm that the search-replace finished.</error>' );
+		}
+		$run_wp_cli( 'cache flush' );
+
+		$state_cleared = true;
+		if ( $this->skip_safety_net ) {
+			$output->writeln( '<comment>Skipping the installation of SafetyNet as a mu-plugin.</comment>' );
+		} else {
+			$state_cleared = $this->clear_copied_safety_net_state( (string) $staging_site->id, $this->get_table_prefix( (string) $staging_site->id ), $output );
+
+			// The host can close a connection left idle since the SSH wait, so each attempt opens its own.
+			install_safety_net_with_retries( static fn() => \WPCOM_Connection_Helper::get_ssh_connection( (string) $staging_site->id ), $output );
+		}
 
 		$output->writeln( "<fg=magenta;options=bold>Updating site name to {$this->site->name}-staging.</>" );
 		$update = update_wpcom_site( $staging_site->id, array( 'blogname' => "{$this->site->name}-staging" ) );
@@ -297,24 +329,6 @@ final class WPCOM_Site_Clone extends Command {
 				'--user' => 'concierge@wordpress.com',
 			)
 		);
-
-		run_wpcom_site_wp_cli_command( $staging_site->id, 'config set WP_ENVIRONMENT_TYPE development --type=constant' );
-
-		// This constant is what makes Safety Net treat the site as non-production and scrub it, so its
-		// outcome is read from the reply - the runner's exit code only covers the connection - and named in
-		// the final banner if it failed.
-		$environment_output = (string) ( $GLOBALS['wp_cli_output'] ?? '' );
-		$environment_set    = ! is_wp_cli_error_output( $environment_output ) && is_wp_cli_success_output( $environment_output );
-
-		run_wpcom_site_wp_cli_command( $staging_site->id, "search-replace {$this->site->URL} $staging_site_https_url" );
-		run_wpcom_site_wp_cli_command( $staging_site->id, 'cache flush' );
-
-		if ( $this->skip_safety_net ) {
-			$output->writeln( '<comment>Skipping the installation of SafetyNet as a mu-plugin.</comment>' );
-		} else {
-			// The host can close a connection left idle since the SSH wait, so each attempt opens its own.
-			install_safety_net_with_retries( static fn() => \WPCOM_Connection_Helper::get_ssh_connection( (string) $staging_site->id ), $output );
-		}
 
 		$deployment_failed = false;
 
@@ -375,6 +389,12 @@ final class WPCOM_Site_Clone extends Command {
 			problem: $safety_net_problem
 		);
 
+		// With an old record of a scrub still there, the staging site reports itself safe whether or not it was scrubbed.
+		if ( ! $state_cleared && true === $safety_net_installed ) {
+			$safety_net_installed = null;
+			$safety_net_problem   = 'Safety Net reports the staging site as scrubbed, but that report may have been copied from the source site.';
+		}
+
 		// Repeated here because the banner of the failed keep request has long scrolled away, and the run would
 		// otherwise end without saying that the data was not kept as asked.
 		if ( $this->keep_data && ! $keep_data_applied ) {
@@ -402,6 +422,10 @@ final class WPCOM_Site_Clone extends Command {
 			$output->writeln( '<error>    Treat the staging site as holding unscrubbed production data until you have checked it.</error>' );
 			$output->writeln( '<error>════════════════════════════════════════════════════════════════</error>' );
 			return Command::FAILURE;
+		}
+
+		if ( ! $this->skip_safety_net ) {
+			$this->remove_clone_copy_guards( (string) $staging_site->id, $output );
 		}
 
 		if ( $expect_kept_data ) {

@@ -13,15 +13,18 @@ const COPY_GUARD_LIFETIME = 86400;
 // region API
 
 /**
- * Runs a callback on a new SSH connection to a Pressable site, retrying while it returns null.
+ * Runs a callback on a new SSH connection to a site, retrying while it returns null.
  *
- * @param   string   $site_id  The Pressable site ID.
+ * @param   string   $platform The site's host, either `pressable` or `wpcom`.
+ * @param   string   $site_id  The site's ID on that host.
  * @param   callable $callback Receives the connection and returns its result, or null to retry.
  * @param   integer  $attempts The number of attempts.
  *
  * @return  mixed  The callback's result, or null if every attempt failed.
  */
-function run_on_pressable_site_ssh( string $site_id, callable $callback, int $attempts = 3 ): mixed {
+function run_on_site_ssh( string $platform, string $site_id, callable $callback, int $attempts = 3 ): mixed {
+	$connection_helper = 'wpcom' === $platform ? WPCOM_Connection_Helper::class : Pressable_Connection_Helper::class;
+
 	for ( $attempt = 1; $attempt <= $attempts; $attempt++ ) {
 		if ( 1 < $attempt ) {
 			sleep( 3 );
@@ -29,9 +32,9 @@ function run_on_pressable_site_ssh( string $site_id, callable $callback, int $at
 
 		$ssh_connection = null;
 		try {
-			$ssh_connection = Pressable_Connection_Helper::get_ssh_connection( $site_id );
+			$ssh_connection = $connection_helper::get_ssh_connection( $site_id );
 			if ( is_null( $ssh_connection ) ) {
-				Pressable_Connection_Helper::forget_credentials( $site_id );
+				$connection_helper::forget_credentials( $site_id );
 				continue;
 			}
 
