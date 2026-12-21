@@ -179,7 +179,7 @@ final class WPCOM_Site_Clone extends Command implements SignalableCommandInterfa
 	 */
 	protected function interact( InputInterface $input, OutputInterface $output ): void {
 		if ( ! $this->skip_safety_net ) {
-			$output->writeln( "<comment>This connects to {$this->site->URL} over SSH, which turns SSH access on if it is off and resets the password of the site's SSH/SFTP user.</comment>" );
+			$output->writeln( "<comment>This connects to {$this->site->URL} over SSH, which turns SSH access on if it is off, and creates the site's SSH/SFTP user or resets its password. SSH access stays on afterwards.</comment>" );
 		}
 
 		$repo_query = $this->gh_repo_branch ? "and connect it to the branch `$this->gh_repo_branch` of {$this->gh_repository_name}" : 'without connecting it to a GitHub repository';

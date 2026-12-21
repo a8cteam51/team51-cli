@@ -66,7 +66,7 @@ trait CopyGuardTrait {
 	 * {@inheritDoc}
 	 */
 	public function getSubscribedSignals(): array { // phpcs:ignore WordPress.NamingConventions.ValidFunctionName.MethodNameInvalid
-		return \extension_loaded( 'pcntl' ) ? array( \SIGINT, \SIGTERM, \SIGHUP ) : array();
+		return \function_exists( 'pcntl_signal' ) ? array( \SIGINT, \SIGTERM, \SIGHUP ) : array();
 	}
 
 	/**
@@ -174,6 +174,9 @@ trait CopyGuardTrait {
 	 */
 	private function add_source_copy_guard( OutputInterface $output ): bool {
 		$output->writeln( "<comment>Adding the copy guard to {$this->copy_guard_source->url}. It does nothing there and is removed once the clone exists.</comment>" );
+		if ( 'wpcom' === $this->copy_guard_platform ) {
+			$output->writeln( '<comment>This turns SSH access on there if it is off, and creates the SSH/SFTP user or resets its password. SSH access stays on afterwards.</comment>' );
+		}
 
 		$written = run_on_site_ssh(
 			$this->copy_guard_platform,
@@ -193,6 +196,9 @@ trait CopyGuardTrait {
 		}
 
 		$output->writeln( "<error>Could not add the copy guard to {$this->copy_guard_source->url}.</error>" );
+		if ( 'pressable' === $this->copy_guard_platform ) {
+			$output->writeln( '<comment>If the site has no SFTP user for concierge@wordpress.com, add it as a collaborator in MyPressable and run the command again.</comment>' );
+		}
 		$this->remove_source_copy_guard( $output );
 		$this->copy_guard = null;
 
