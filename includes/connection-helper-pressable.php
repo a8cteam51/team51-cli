@@ -31,6 +31,13 @@ final class Pressable_Connection_Helper extends Abstract_Connection_Helper {
 	 */
 	private const SFTP_USER_PROVISION_ATTEMPTS = 6;
 
+	/**
+	 * The credentials of the sites connected to in this run, by site identifier.
+	 *
+	 * @var \stdClass[]
+	 */
+	private static array $credentials = array();
+
 	// endregion
 
 	// region METHODS
@@ -79,6 +86,17 @@ final class Pressable_Connection_Helper extends Abstract_Connection_Helper {
 		return false;
 	}
 
+	/**
+	 * Makes the next connection to a site rotate its password again, for when another run has rotated it since.
+	 *
+	 * @param   string $site_identifier The site to forget the credentials of.
+	 *
+	 * @return  void
+	 */
+	public static function forget_credentials( string $site_identifier ): void {
+		unset( self::$credentials[ $site_identifier ] );
+	}
+
 	// endregion
 
 	// region HELPERS
@@ -87,10 +105,9 @@ final class Pressable_Connection_Helper extends Abstract_Connection_Helper {
 	 * {@inheritdoc}
 	 */
 	protected static function get_credentials( string $site_identifier ): ?stdClass {
-		static $cache    = array();
 		static $reported = array();
 
-		if ( empty( $cache[ $site_identifier ] ) ) {
+		if ( empty( self::$credentials[ $site_identifier ] ) ) {
 			$sftp_user = get_pressable_site_sftp_user( $site_identifier, self::SFTP_USER_EMAIL );
 			if ( \is_null( $sftp_user ) ) {
 				// Reported once per site: the caller waiting on a new site retries this in a loop, and the
@@ -103,10 +120,10 @@ final class Pressable_Connection_Helper extends Abstract_Connection_Helper {
 				return null;
 			}
 
-			$cache[ $site_identifier ] = rotate_pressable_site_sftp_user_password( $site_identifier, $sftp_user->username );
+			self::$credentials[ $site_identifier ] = rotate_pressable_site_sftp_user_password( $site_identifier, $sftp_user->username );
 		}
 
-		return $cache[ $site_identifier ];
+		return self::$credentials[ $site_identifier ];
 	}
 
 	// endregion

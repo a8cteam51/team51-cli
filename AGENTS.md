@@ -48,6 +48,7 @@ team51-cli/
 │   ├── connection-helper-wpcom.php
 │   ├── functions.php            # Core helpers (console, input, process)
 │   ├── functions-*.php           # Service-specific (1password, deployhq, github, jetpack, pressable, wporg, wpcom)
+│   ├── functions-copy-guard.php # Holds scheduled jobs and email on a clone until Safety Net has scrubbed it; written to the source before cloning
 │   ├── functions-pressable-deployignore.php # Pressable's .deployignore matching, the allowlist block and its checks; wp-content listing and snapshots over SSH; the pre-connect check
 │   ├── parallel-process.php
 │   ├── poseidon-review-drivers.php # Model providers for poseidon:pr-review (Anthropic, OpenAI through Codex, LM Studio) and their setup instructions
@@ -57,7 +58,7 @@ team51-cli/
 │   └── enum-site-type.php
 ├── mcp/
 │   └── Team51McpTools.php       # MCP tool definitions (McpTool attribute)
-└── scaffold/            # Files to deploy (load-safety-net.php)
+└── scaffold/            # Files to deploy (load-safety-net.php, copy-guard.php)
 ```
 
 ---

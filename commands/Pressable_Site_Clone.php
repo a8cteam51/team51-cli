@@ -2,8 +2,10 @@
 
 namespace WPCOMSpecialProjects\CLI\Command;
 
+use phpseclib3\Net\SSH2;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Command\SignalableCommandInterface;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -17,7 +19,7 @@ use WPCOMSpecialProjects\CLI\Helper\AutocompleteTrait;
  * Creates a development clone of an existing Pressable site.
  */
 #[AsCommand( name: 'pressable:clone-site', aliases: array( 'pressable:create-development-site' ) )]
-final class Pressable_Site_Clone extends Command {
+final class Pressable_Site_Clone extends Command implements SignalableCommandInterface {
 	use AutocompleteTrait;
 
 	// region FIELDS AND CONSTANTS
@@ -113,6 +115,34 @@ final class Pressable_Site_Clone extends Command {
 	 */
 	private ?bool $skip_repository = null;
 
+	/**
+	 * The guard that holds scheduled jobs and email on the clone, or null when the clone runs without one.
+	 *
+	 * @var \stdClass|null
+	 */
+	private ?\stdClass $copy_guard = null;
+
+	/**
+	 * Whether the guard may still be on the source site.
+	 *
+	 * @var bool
+	 */
+	private bool $copy_guard_on_source = false;
+
+	/**
+	 * Whether the guard was seen on the clone and not removed since.
+	 *
+	 * @var bool
+	 */
+	private bool $copy_guard_on_clone = false;
+
+	/**
+	 * Whether the run is over and only cleans up, which a signal must not cut short.
+	 *
+	 * @var bool
+	 */
+	private bool $cleaning_up = false;
+
 	// endregion
 
 	// region INHERITED METHODS
@@ -122,7 +152,7 @@ final class Pressable_Site_Clone extends Command {
 	 */
 	protected function configure(): void {
 		$this->setDescription( 'Creates a development clone of an existing Pressable site.' )
-			->setHelp( 'Use this command to create a development clone of an existing Pressable site. The clone deploys the way the site does: a site that deploys through Pressable\'s GitHub integration gets a clone connected to the branch, which is created from the site\'s branch when missing; a site that deploys through DeployHQ gets a clone with a DeployHQ server.' );
+			->setHelp( 'Use this command to create a development clone of an existing Pressable site. The clone deploys the way the site does: a site that deploys through Pressable\'s GitHub integration gets a clone connected to the branch, which is created from the site\'s branch when missing; a site that deploys through DeployHQ gets a clone with a DeployHQ server. While the clone is created, a small mu-plugin is added to the site and removed again: it does nothing there, and holds scheduled jobs and email on the clone until Safety Net has scrubbed it.' );
 
 		$this->addArgument( 'site', InputArgument::REQUIRED, 'The site to clone.' )
 			->addArgument( 'label', InputArgument::OPTIONAL, 'The suffix to append to the site name. Defaults to `development`.' )
@@ -247,6 +277,25 @@ final class Pressable_Site_Clone extends Command {
 
 	/**
 	 * {@inheritDoc}
+	 */
+	public function getSubscribedSignals(): array {
+		return \extension_loaded( 'pcntl' ) ? array( \SIGINT, \SIGTERM, \SIGHUP ) : array();
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	public function handleSignal( int $signal, int|false $previous_exit_code = 0 ): int|false {
+		console_writeln( "\n<comment>Interrupted. Cleaning up, please wait...</comment>" );
+		if ( $this->cleaning_up ) {
+			return false;
+		}
+
+		return 128 + $signal;
+	}
+
+	/**
+	 * {@inheritDoc}
 	 *
 	 * @noinspection PhpUnhandledExceptionInspection
 	 */
@@ -254,12 +303,38 @@ final class Pressable_Site_Clone extends Command {
 		$created_site = null;
 		$status       = Command::FAILURE;
 
+		$this->copy_guard           = null;
+		$this->copy_guard_on_source = false;
+		$this->copy_guard_on_clone  = false;
+		$this->cleaning_up          = false;
+
+		$finished = false;
+		$finish   = function () use ( $output, &$created_site, &$status, &$finished ): void {
+			if ( $finished ) {
+				return;
+			}
+
+			$this->cleaning_up = true;
+			$this->remove_source_copy_guard( $output );
+			$finished = true;
+			if ( Command::SUCCESS !== $status && ! \is_null( $created_site ) ) {
+				print_failed_clone_cleanup( $output, 'pressable', (string) $created_site->id, $created_site->url, $created_site->safety_net_confirmed );
+				if ( $this->copy_guard_on_clone ) {
+					$output->writeln( '<comment>Scheduled jobs and email are held on the clone for 24 hours after it was created. If you keep it, release them once Safety Net is active:</comment>' );
+					$this->print_copy_guard_removal( $output, (string) $created_site->id, COPY_GUARD_PREFIX . '*.php' );
+				} elseif ( ! $created_site->safety_net_confirmed ) {
+					$output->writeln( '<error>⚠  Could not confirm that scheduled jobs and email are held on the clone. They can run with real customer data until Safety Net is active, so clean it up now.</error>' );
+				}
+			}
+		};
+
+		// A signal and a nested command that exits both skip the `finally` below.
+		\register_shutdown_function( $finish );
+
 		try {
 			$status = $this->run_clone( $input, $output, $created_site );
 		} finally {
-			if ( Command::SUCCESS !== $status && ! \is_null( $created_site ) ) {
-				print_failed_clone_cleanup( $output, 'pressable', (string) $created_site->id, $created_site->url, $created_site->safety_net_confirmed );
-			}
+			$finish();
 		}
 
 		return $status;
@@ -288,6 +363,14 @@ final class Pressable_Site_Clone extends Command {
 		$repo_text = $this->gh_repo_branch ? "and connect it to the branch `$this->gh_repo_branch` of {$this->gh_repository->full_name}" : 'without connecting it to a GitHub repository';
 		$output->writeln( "<fg=magenta;options=bold>Creating a development clone with the suffix `$this->label` of the Pressable site {$this->site->displayName} (ID {$this->site->id}, URL {$this->site->url}) in the $this->datacenter datacenter $repo_text.</>" );
 
+		if ( ! $this->skip_safety_net && ! $this->add_source_copy_guard( $output ) ) {
+			$question = new ConfirmationQuestion( '<question>Do you want to clone without it? Scheduled jobs and email can then run on the clone with real customer data until Safety Net is installed. [y/N]</question> ', false );
+			if ( true !== $this->getHelper( 'question' )->ask( $input, $output, $question ) ) {
+				$output->writeln( '<error>Nothing was created. Aborting!</error>' );
+				return Command::FAILURE;
+			}
+		}
+
 		// Create the site and wait for it to be deployed+cloned.
 		$site_clone = create_pressable_site_clone( $this->site->id, "$this->site_root_name-$this->label", $this->datacenter );
 		if ( \is_null( $site_clone ) ) {
@@ -315,6 +398,8 @@ final class Pressable_Site_Clone extends Command {
 
 		$created_site->url = (string) ( $site_clone->url ?? $created_site->url );
 
+		$this->remove_source_copy_guard( $output );
+
 		// A clone does not always inherit the concierge collaborator, and without it every SSH and SFTP
 		// connection below fails with `SFTP user not found.`
 		if ( ! \Pressable_Connection_Helper::ensure_sftp_user( $site_clone->id ) ) {
@@ -326,6 +411,7 @@ final class Pressable_Site_Clone extends Command {
 		// pass - so cutting it short here would strand a clone that was moments from being reachable, holding
 		// unscrubbed production data. The reason is already on screen; the budget is the safety margin.
 		wait_on_pressable_site_ssh( $site_clone->id, $output )?->disconnect();
+		$this->ensure_clone_copy_guard( $site_clone, $output );
 
 		// Must run before anything loads WordPress on the clone - the password rotation's WP-CLI fallback below
 		// does - because Safety Net's first run there decides whether the data is kept or deleted.
@@ -344,14 +430,6 @@ final class Pressable_Site_Clone extends Command {
 			$output
 		);
 
-		// Run a few commands to set up the site.
-		$rotate_status = run_app_command_safely(
-			Pressable_Site_WP_User_Password_Rotate::getDefaultName(),
-			array(
-				'site'   => $site_clone->id,
-				'--user' => 'concierge@wordpress.com',
-			)
-		);
 		run_pressable_site_wp_cli_command( $site_clone->id, 'config set WP_ENVIRONMENT_TYPE development --type=constant' );
 
 		// This constant is what makes Safety Net treat the clone as non-production and scrub it, so its
@@ -360,12 +438,25 @@ final class Pressable_Site_Clone extends Command {
 		$environment_output = (string) ( $GLOBALS['wp_cli_output'] ?? '' );
 		$environment_set    = ! is_wp_cli_error_output( $environment_output ) && is_wp_cli_success_output( $environment_output );
 
+		$table_prefix  = $this->get_table_prefix( $site_clone );
+		$state_cleared = true;
+
 		if ( $this->skip_safety_net ) {
 			$output->writeln( '<comment>Skipping the installation of SafetyNet as a mu-plugin.</comment>' );
 		} else {
+			$state_cleared = $this->clear_copied_safety_net_state( $site_clone, $table_prefix, $output );
+
 			// The host can close a connection left idle since the SSH wait, so each attempt opens its own.
 			install_safety_net_with_retries( static fn() => \Pressable_Connection_Helper::get_ssh_connection( (string) $site_clone->id ), $output );
 		}
+
+		$rotate_status = run_app_command_safely(
+			Pressable_Site_WP_User_Password_Rotate::getDefaultName(),
+			array(
+				'site'   => $site_clone->id,
+				'--user' => 'concierge@wordpress.com',
+			)
+		);
 
 		$connect_problem = null;
 		if ( ! \is_null( $this->deployhq_project ) ) {
@@ -385,8 +476,7 @@ final class Pressable_Site_Clone extends Command {
 
 		// Done last because it seems to cause issues sometimes with the connection breaking off.
 		// The bare source domain also matches admin emails, so the users tables are skipped by name: escapeshellcmd breaks a `*` glob.
-		$table_prefix = $this->get_table_prefix( $site_clone );
-		$skip_users   = \is_null( $table_prefix ) ? '' : " --skip-tables={$table_prefix}users,{$table_prefix}usermeta";
+		$skip_users = \is_null( $table_prefix ) ? '' : " --skip-tables={$table_prefix}users,{$table_prefix}usermeta";
 		run_pressable_site_wp_cli_command( $site_clone->id, "search-replace {$this->site->url} $site_clone->url$skip_users" );
 		run_pressable_site_wp_cli_command( $site_clone->id, 'cache flush' );
 
@@ -427,6 +517,12 @@ final class Pressable_Site_Clone extends Command {
 			problem: $safety_net_problem
 		);
 
+		// With an old record of a scrub still there, the clone reports itself safe whether or not it was scrubbed.
+		if ( ! $state_cleared && true === $safety_net_installed ) {
+			$safety_net_installed = null;
+			$safety_net_problem   = 'Safety Net reports the clone as scrubbed, but that report may have been copied from the source site.';
+		}
+
 		// Repeated here because the banner of the failed keep request has long scrolled away, and the run would
 		// otherwise end without saying that the data was not kept as asked.
 		if ( $this->keep_data && ! $keep_data_applied ) {
@@ -456,6 +552,10 @@ final class Pressable_Site_Clone extends Command {
 			return Command::FAILURE;
 		}
 
+		if ( ! $this->skip_safety_net ) {
+			$this->remove_clone_copy_guards( $site_clone, $output );
+		}
+
 		if ( $expect_kept_data ) {
 			$output->writeln( '<comment>════════════════════════════════════════════════════════════════</comment>' );
 			$output->writeln( "<comment>⚠  The clone keeps the source site's real users, orders and subscriptions ({$this->get_keep_data_duration()}).</comment>" );
@@ -474,6 +574,153 @@ final class Pressable_Site_Clone extends Command {
 	// endregion
 
 	// region HELPERS
+
+	/**
+	 * Writes the guard to the source site, so that the clone has it from its first request.
+	 *
+	 * @param   OutputInterface $output The output object.
+	 *
+	 * @return  boolean  Whether the guard is in place.
+	 */
+	private function add_source_copy_guard( OutputInterface $output ): bool {
+		$output->writeln( "<comment>Adding the copy guard to {$this->site->url}. It does nothing there and is removed once the clone exists.</comment>" );
+
+		$written = run_on_pressable_site_ssh(
+			(string) $this->site->id,
+			function ( SSH2 $ssh_connection ): ?bool {
+				$this->copy_guard ??= build_copy_guard( $ssh_connection );
+				if ( \is_null( $this->copy_guard ) ) {
+					return null;
+				}
+
+				$this->copy_guard_on_source = true;
+				return write_copy_guard( $ssh_connection, $this->copy_guard, true );
+			}
+		);
+		if ( true === $written ) {
+			return true;
+		}
+
+		$output->writeln( "<error>Could not add the copy guard to {$this->site->url}.</error>" );
+		$this->remove_source_copy_guard( $output );
+		$this->copy_guard = null;
+
+		return false;
+	}
+
+	/**
+	 * Removes the guard from the source site, or says how to when that fails. Does nothing once it is removed.
+	 *
+	 * @param   OutputInterface $output The output object.
+	 *
+	 * @return  void
+	 */
+	private function remove_source_copy_guard( OutputInterface $output ): void {
+		if ( ! $this->copy_guard_on_source ) {
+			return;
+		}
+
+		$output->writeln( "<comment>Removing the copy guard from {$this->site->url}...</comment>" );
+		$removed                    = run_on_pressable_site_ssh( (string) $this->site->id, fn( SSH2 $ssh_connection ) => delete_copy_guard( $ssh_connection, $this->copy_guard ) );
+		$this->copy_guard_on_source = false;
+		if ( true === $removed ) {
+			return;
+		}
+
+		$output->writeln( "<error>⚠  Could not confirm that the copy guard is gone from {$this->site->url}. It does nothing there, but remove it:</error>" );
+		$this->print_copy_guard_removal( $output, (string) $this->site->id, $this->copy_guard->name );
+	}
+
+	/**
+	 * Checks that the clone came with the guard, and writes it there if it did not.
+	 *
+	 * @param   \stdClass       $site_clone The clone.
+	 * @param   OutputInterface $output     The output object.
+	 *
+	 * @return  void
+	 */
+	private function ensure_clone_copy_guard( \stdClass $site_clone, OutputInterface $output ): void {
+		if ( \is_null( $this->copy_guard ) ) {
+			return;
+		}
+
+		$copied = run_on_pressable_site_ssh( (string) $site_clone->id, fn( SSH2 $ssh_connection ) => has_copy_guard( $ssh_connection, $this->copy_guard ) );
+		if ( true === $copied ) {
+			$this->copy_guard_on_clone = true;
+			$output->writeln( '<fg=green;options=bold>The copy guard holds scheduled jobs and email on the clone.</>' );
+			return;
+		}
+
+		$written = run_on_pressable_site_ssh( (string) $site_clone->id, fn( SSH2 $ssh_connection ) => write_copy_guard( $ssh_connection, $this->copy_guard, false ) );
+
+		$this->copy_guard_on_clone = true === $written;
+		$output->writeln(
+			true === $written
+				? '<error>⚠  The clone came without the copy guard. It is in place now, but scheduled jobs and email may have run before that.</error>'
+				: '<error>⚠  The clone came without the copy guard and it could not be added. Scheduled jobs and email may run until Safety Net is installed.</error>'
+		);
+	}
+
+	/**
+	 * Removes every guard from the clone, so that its scheduled jobs start.
+	 *
+	 * @param   \stdClass       $site_clone The clone.
+	 * @param   OutputInterface $output     The output object.
+	 *
+	 * @return  void
+	 */
+	private function remove_clone_copy_guards( \stdClass $site_clone, OutputInterface $output ): void {
+		$removed                   = run_on_pressable_site_ssh( (string) $site_clone->id, static fn( SSH2 $ssh_connection ) => delete_copy_guard( $ssh_connection ) );
+		$this->copy_guard_on_clone = false;
+		if ( true === $removed ) {
+			return;
+		}
+
+		$output->writeln( '<error>⚠  Could not confirm that the copy guard is gone from the clone. It holds scheduled jobs and email there for up to 24 hours. To release them now:</error>' );
+		$this->print_copy_guard_removal( $output, (string) $site_clone->id, COPY_GUARD_PREFIX . '*.php' );
+	}
+
+	/**
+	 * Prints the commands that remove a guard by hand.
+	 *
+	 * @param   OutputInterface $output  The output object.
+	 * @param   string          $site_id The site to remove it from.
+	 * @param   string          $name    The file name or pattern.
+	 *
+	 * @return  void
+	 */
+	private function print_copy_guard_removal( OutputInterface $output, string $site_id, string $name ): void {
+		$output->writeln( "    team51 pressable:open-site-shell $site_id" );
+		$output->writeln( "    rm -vf {,/}htdocs/wp-content/mu-plugins/$name" );
+	}
+
+	/**
+	 * Clears the record of an earlier scrub that the clone copied from its source site.
+	 *
+	 * @param   \stdClass       $site_clone   The clone.
+	 * @param   string|null     $table_prefix The clone's database table prefix, if known.
+	 * @param   OutputInterface $output       The output object.
+	 *
+	 * @return  boolean  Whether the clone is known to carry no such record.
+	 */
+	private function clear_copied_safety_net_state( \stdClass $site_clone, ?string $table_prefix, OutputInterface $output ): bool {
+		$cleared = 0;
+		$done    = \is_null( $table_prefix ) ? null : run_on_pressable_site_ssh(
+			(string) $site_clone->id,
+			static function ( SSH2 $ssh_connection ) use ( $table_prefix, &$cleared ): true|null {
+				return clear_copied_safety_net_state( $ssh_connection, $table_prefix, $cleared );
+			}
+		);
+		if ( true !== $done ) {
+			$output->writeln( '<error>Could not check the clone for the record of an earlier Safety Net scrub.</error>' );
+			return false;
+		}
+		if ( 0 < $cleared ) {
+			$output->writeln( '<comment>Cleared the record of an earlier Safety Net scrub copied from the source site, so the clone is scrubbed again.</comment>' );
+		}
+
+		return true;
+	}
 
 	/**
 	 * Finds the repository and branch the given site deploys through Pressable's GitHub integration, and asks for the clone's branch.

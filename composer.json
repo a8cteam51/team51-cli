@@ -43,6 +43,7 @@
       "includes/exposed-files.php",
       "includes/functions.php",
       "includes/functions-1password.php",
+      "includes/functions-copy-guard.php",
       "includes/functions-deployhq.php",
       "includes/functions-github.php",
       "includes/functions-jetpack.php",
