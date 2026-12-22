@@ -450,8 +450,7 @@ function split_wpcom_plugin_update_targets_by_network( array $targets, array $si
 	$groups = array();
 	foreach ( $targets as $site_id => $target ) {
 		$address = $to_address( $target['siteurl'] );
-		$network = ( $sites[ $site_id ]->is_multisite ?? false ) ? $to_address( (string) ( $sites[ $site_id ]->options->main_network_site ?? '' ) ) : '';
-		$network = '' === $network ? $address : $network;
+		$network = ( $sites[ $site_id ]->is_multisite ?? false ) ? $to_address( $sites[ $site_id ]->options->main_network_site ) : $address;
 
 		// A site whose address is unknown can't be matched to another one.
 		$groups[ '' === $network ? "#$site_id" : $network ][ $site_id ] = $address;
@@ -551,6 +550,15 @@ function build_wpcom_plugin_update_plan( string $plugin, string $sites_spec, ?st
 		);
 		if ( \is_null( $networks ) ) {
 			throw new \RuntimeException( 'Could not check which of the requested sites belong to the same multisite network.' );
+		}
+		foreach ( \array_keys( $targets ) as $site_id ) {
+			$is_multisite = $networks[ $site_id ]->is_multisite ?? null;
+			if ( false === $is_multisite || ( true === $is_multisite && ! empty( $networks[ $site_id ]->options->main_network_site ) ) ) {
+				continue;
+			}
+			// It could share its plugin files with another target, so it isn't safe to update alongside them.
+			$unqueryable[ $site_id ] = (object) array( 'errors' => array( 'unknown_network' => array( 'Update this site on its own.' ) ) );
+			unset( $targets[ $site_id ] );
 		}
 		[ $targets, $shared ] = split_wpcom_plugin_update_targets_by_network( $targets, $networks );
 	}
