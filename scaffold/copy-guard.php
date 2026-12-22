@@ -27,7 +27,7 @@
 
 	// A plugin that replaces wp_mail() usually checks for it first, and its version would skip the filter below.
 	if ( ! function_exists( 'wp_mail' ) ) {
-		function wp_mail() { // phpcs:ignore
+		function wp_mail( ...$args ) { // phpcs:ignore
 			return false;
 		}
 	}
