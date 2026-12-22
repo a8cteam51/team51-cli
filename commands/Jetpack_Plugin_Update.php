@@ -79,6 +79,14 @@ final class Jetpack_Plugin_Update extends Command {
 	private ?array $targets = null;
 
 	/**
+	 * Sites that share their plugin files with a target, keyed by site ID. They are updated through that
+	 * target: updating one plugins folder from several sites at once can empty it.
+	 *
+	 * @var array
+	 */
+	private array $shared = array();
+
+	/**
 	 * Sites that could not be queried for their installed plugins, keyed by WPCOM ID. Surfaced in the
 	 * summary and the exit code so a fleet-wide push cannot silently skip unreachable sites.
 	 *
@@ -95,7 +103,7 @@ final class Jetpack_Plugin_Update extends Command {
 	 */
 	protected function configure(): void {
 		$this->setDescription( 'Updates a given plugin on connected sites where it is installed.' )
-			->setHelp( 'Use this command to push a new plugin release to sites that have the plugin installed. Pass --sites to choose the targets: `all` for the whole connected fleet, a comma-separated list of site URLs and/or WPCOM IDs, or the path to a CSV whose first column holds the site URLs. Each site is updated via the WPCOM plugin update endpoint, which relies on the site having already detected a newer version from the plugin\'s own update source (wp.org, or a custom Update URI such as GitHub) — so a freshly published release may not reach every site immediately. If a release has been published but sites have not detected it yet, pass --refresh to make the targeted sites (those chosen with --sites) re-check for updates first (via the Atlantis lever), then update. Only sites with an active Jetpack connection to WPCOM are processed.' );
+			->setHelp( 'Use this command to push a new plugin release to sites that have the plugin installed. Pass --sites to choose the targets: `all` for the whole connected fleet, a comma-separated list of site URLs and/or WPCOM IDs, or the path to a CSV whose first column holds the site URLs. Each site is updated via the WPCOM plugin update endpoint, which relies on the site having already detected a newer version from the plugin\'s own update source (wp.org, or a custom Update URI such as GitHub) — so a freshly published release may not reach every site immediately. If a release has been published but sites have not detected it yet, pass --refresh to make the targeted sites (those chosen with --sites) re-check for updates first (via the Atlantis lever), then update. Only sites with an active Jetpack connection to WPCOM are processed. The sites of a multisite network share their plugin files, so each network is updated through one of its sites.' );
 
 		$this->addArgument( 'plugin', InputArgument::REQUIRED, 'The plugin to update. The term is matched exactly against the folder name, the main file name, and the textdomain.' );
 
@@ -134,6 +142,7 @@ final class Jetpack_Plugin_Update extends Command {
 
 		$this->sites       = $plan['sites'];
 		$this->targets     = $plan['targets'];
+		$this->shared      = $plan['shared'];
 		$this->unqueryable = $plan['unqueryable'];
 
 		// Surface how the fleet was narrowed, mirroring what the planner did.
@@ -180,6 +189,18 @@ final class Jetpack_Plugin_Update extends Command {
 			array( 'Site ID', 'Site URL', 'Plugin', 'Installed Version' ),
 			"Sites to update `$this->plugin`"
 		);
+		if ( ! empty( $this->shared ) ) {
+			output_table(
+				$output,
+				\array_map(
+					fn( $site_id, $site ) => array( $site_id, $site['siteurl'], $this->targets[ $site['updated_through'] ]['siteurl'] ),
+					\array_keys( $this->shared ),
+					$this->shared
+				),
+				array( 'Site ID', 'Site URL', 'Updated through' ),
+				'Same plugin files as a site above'
+			);
+		}
 
 		if ( $this->dry_run ) {
 			$this->warn_unqueryable( $output );

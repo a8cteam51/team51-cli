@@ -433,6 +433,45 @@ function validate_wpcom_plugin_update_options( ?string $environment ): void {
 }
 
 /**
+ * Keeps one plugin update target per set of plugin files.
+ *
+ * The sites of a multisite network share one plugins folder, and the update endpoint calls every site at
+ * once. Concurrent updates of one folder delete each other's files and can leave it empty. The network's
+ * main site is kept when it is a target, otherwise the first of its sites.
+ *
+ * @param   array $targets The targets, keyed by site ID.
+ * @param   array $sites   The WPCOM sites with their `is_multisite` flag and `main_network_site` option, keyed by site ID.
+ *
+ * @return  array A two-element list: the targets to update, and the others, each with the `updated_through` site ID.
+ */
+function split_wpcom_plugin_update_targets_by_network( array $targets, array $sites ): array {
+	$to_address = static fn( string $url ): string => \rtrim( \preg_replace( '#^https?://#', '', \strtolower( \trim( $url ) ) ), '/' );
+
+	$groups = array();
+	foreach ( $targets as $site_id => $target ) {
+		$address = $to_address( $target['siteurl'] );
+		$network = ( $sites[ $site_id ]->is_multisite ?? false ) ? $to_address( (string) ( $sites[ $site_id ]->options->main_network_site ?? '' ) ) : '';
+		$network = '' === $network ? $address : $network;
+
+		// A site whose address is unknown can't be matched to another one.
+		$groups[ '' === $network ? "#$site_id" : $network ][ $site_id ] = $address;
+	}
+
+	$shared = array();
+	foreach ( $groups as $network => $addresses ) {
+		$main_site_id = \array_search( (string) $network, $addresses, true );
+		$kept_site_id = false === $main_site_id ? \array_key_first( $addresses ) : $main_site_id;
+		foreach ( \array_keys( $addresses ) as $site_id ) {
+			if ( $site_id !== $kept_site_id ) {
+				$shared[ $site_id ] = $targets[ $site_id ] + array( 'updated_through' => $kept_site_id );
+			}
+		}
+	}
+
+	return array( \array_diff_key( $targets, $shared ), $shared );
+}
+
+/**
  * Resolves sites + plugin into a target structure for a plugin update.
  *
  * Pure of console output. Reproduces the resolve -> environment filter -> inventory -> match flow.
@@ -441,10 +480,10 @@ function validate_wpcom_plugin_update_options( ?string $environment ): void {
  * @param   string      $sites_spec  `all`, a comma-separated list of URLs/IDs, or a CSV path.
  * @param   string|null $environment Optional `staging`/`production` URL filter.
  *
- * @return  array{targets: array, unqueryable: array, unmatched: array, sites: array, fetched_count: int, matched_count: int, env_before: int, env_after: int}
+ * @return  array{targets: array, shared: array, unqueryable: array, unmatched: array, sites: array, fetched_count: int, matched_count: int, env_before: int, env_after: int}
  *
  * @throws  \InvalidArgumentException If no sites match or none survive the environment filter.
- * @throws  \RuntimeException         If the fleet or the inventory cannot be resolved.
+ * @throws  \RuntimeException         If the fleet, the inventory or the multisite networks cannot be resolved.
  */
 function build_wpcom_plugin_update_plan( string $plugin, string $sites_spec, ?string $environment ): array {
 	$all_sites = get_wpcom_jetpack_sites();
@@ -502,8 +541,23 @@ function build_wpcom_plugin_update_plan( string $plugin, string $sites_spec, ?st
 		}
 	}
 
+	$shared = array();
+	if ( \count( $targets ) > 1 ) {
+		$networks = get_wpcom_sites(
+			array(
+				'fields'  => 'ID,is_multisite,options',
+				'options' => 'main_network_site',
+			)
+		);
+		if ( \is_null( $networks ) ) {
+			throw new \RuntimeException( 'Could not check which of the requested sites belong to the same multisite network.' );
+		}
+		[ $targets, $shared ] = split_wpcom_plugin_update_targets_by_network( $targets, $networks );
+	}
+
 	return array(
 		'targets'       => $targets,
+		'shared'        => $shared,
 		'unqueryable'   => $unqueryable,
 		'unmatched'     => $unmatched,
 		'sites'         => $sites,

@@ -2643,6 +2643,16 @@ final class Team51McpTools {
 			$counts['update'] = ( $counts['update'] ?? 0 ) + 1;
 		}
 
+		// Sites that share their plugin files with a target are updated through it.
+		$shared_rows = array();
+		foreach ( $plan['shared'] as $site_id => $site ) {
+			$shared_rows[] = array(
+				'site_id'         => $site_id,
+				'site_url'        => $site['siteurl'],
+				'updated_through' => $site['updated_through'],
+			);
+		}
+
 		$response = array(
 			'dry_run'        => $dry_run,
 			'plugin'         => $plugin,
@@ -2651,6 +2661,7 @@ final class Team51McpTools {
 			'targeted_count' => \count( $plan['targets'] ),
 			'plan_counts'    => $counts,
 			'plan'           => $plan_rows,
+			'shared'         => $shared_rows,
 			'unqueryable'    => \array_keys( $plan['unqueryable'] ),
 			'unmatched'      => $plan['unmatched'],
 		);
