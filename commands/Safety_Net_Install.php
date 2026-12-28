@@ -54,18 +54,47 @@ final class Safety_Net_Install extends Command {
 			->setHelp( 'Retries up to 3 times on a fresh SSH connection. If the site has an older Safety Net, asks whether to update it to the latest release. When WP_ENVIRONMENT_TYPE is production or not set, sets it to development: at once on a site that the host flags as staging, and on any other site only after you type the site URL. Then checks the Safety Net status endpoint. Use it first on a failed clone, before deleting the site.' );
 
 		$this->addArgument( 'site', InputArgument::OPTIONAL, 'The domain or numeric ID of the site to install Safety Net on.' )
-			->addOption( 'wpcom', null, InputOption::VALUE_NONE, 'The site is a WordPress.com site. The default is a Pressable site.' );
+			->addOption( 'wpcom', null, InputOption::VALUE_NONE, 'The site is a WordPress.com site. The command sets this option itself for a *.wpcomstaging.com address, and when Pressable has no such site. A numeric ID with --no-interaction needs the option.' );
 	}
 
 	/**
 	 * {@inheritDoc}
+	 *
+	 * @throws \InvalidArgumentException If no site matches the input, or a numeric ID needs --wpcom because nobody can confirm the site.
+	 * @throws \RuntimeException         If the Pressable lookup fails for a reason other than a missing site.
 	 */
 	protected function initialize( InputInterface $input, OutputInterface $output ): void {
+		// The interactive shell reuses this instance, so a site from an earlier run must not remain.
+		$this->site  = null;
 		$this->wpcom = get_bool_input( $input, 'wpcom' );
-		$input->setOption( 'wpcom', $this->wpcom );
+		$site        = get_site_input( $input, fn() => $this->prompt_site_input( $input, $output ) );
 
-		$prompt     = fn() => $this->prompt_site_input( $input, $output );
-		$this->site = $this->wpcom ? get_wpcom_site_input( $input, $prompt ) : get_pressable_site_input( $input, $prompt );
+		if ( ! $this->wpcom && str_ends_with( normalize_wpcom_site_host( $site ), '.wpcomstaging.com' ) ) {
+			$output->writeln( "<comment>$site is a WordPress.com address, so the command uses --wpcom.</comment>" );
+			$this->wpcom = true;
+		}
+
+		$not_found = 'Invalid WPCOM site.';
+		if ( ! $this->wpcom ) {
+			$this->site = get_pressable_site( $site );
+			if ( \is_null( $this->site ) ) {
+				if ( ! \in_array( \API_Helper::$last_http_code, array( 400, 404 ), true ) ) {
+					throw new \RuntimeException( 'The Pressable lookup failed, so the command cannot tell which platform has the site. Try again, or use --wpcom for a WordPress.com site.' );
+				}
+				if ( is_numeric( $site ) && ! $input->isInteractive() ) {
+					throw new \InvalidArgumentException( "Pressable has no site $site. If $site is a WordPress.com site ID, run the command again with --wpcom." );
+				}
+
+				$output->writeln( "<comment>Pressable has no site $site. The command tries again with --wpcom.</comment>" );
+				$this->wpcom = true;
+				$not_found   = "No Pressable or WordPress.com site matches $site.";
+			}
+		}
+		if ( \is_null( $this->site ) ) {
+			$this->site = get_wpcom_site( $site ) ?? throw new \InvalidArgumentException( $not_found );
+		}
+
+		$input->setOption( 'wpcom', $this->wpcom );
 		$input->setArgument( 'site', (string) ( $this->wpcom ? $this->site->ID : $this->site->id ) ); // phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- WPCOM API field, not ours.
 	}
 
