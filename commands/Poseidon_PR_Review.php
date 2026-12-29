@@ -4,6 +4,7 @@ namespace WPCOMSpecialProjects\CLI\Command;
 
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Command\SignalableCommandInterface;
 use Symfony\Component\Console\Input\InputArgument;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
@@ -11,6 +12,7 @@ use Symfony\Component\Console\Output\ConsoleOutputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Question\ConfirmationQuestion;
 use Symfony\Component\Console\Question\Question;
+use Symfony\Component\Filesystem\Exception\IOException;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -27,7 +29,7 @@ use WPCOMSpecialProjects\CLI\Helper\Review_Problem;
  * other organisations such as `Automattic`. It deliberately bypasses OpsOasis.
  */
 #[AsCommand( name: 'poseidon:pr-review' )]
-final class Poseidon_PR_Review extends Command {
+final class Poseidon_PR_Review extends Command implements SignalableCommandInterface {
 	use AutocompleteTrait;
 
 	// region FIELDS AND CONSTANTS
@@ -38,6 +40,11 @@ final class Poseidon_PR_Review extends Command {
 	 * @see https://fieldguide.automattic.com/github-enterprise-for-automattic/#using-the-github-cli
 	 */
 	private const GHE_PROXY = 'socks5://127.0.0.1:8080';
+
+	/**
+	 * The time limit of one download from GitHub, in seconds.
+	 */
+	private const DOWNLOAD_TIMEOUT = 300;
 
 	/**
 	 * The per-user file that records which providers the user confirmed a paid plan for.
@@ -120,6 +127,27 @@ final class Poseidon_PR_Review extends Command {
 	 * @var integer
 	 */
 	private int $timeout = 1200;
+
+	/**
+	 * The temporary directories that the run must remove.
+	 *
+	 * @var string[]
+	 */
+	private array $temp_dirs = array();
+
+	/**
+	 * The download in progress.
+	 *
+	 * @var Process|null
+	 */
+	private ?Process $download = null;
+
+	/**
+	 * Whether the run is over and only cleans up, which a signal must not cut short.
+	 *
+	 * @var bool
+	 */
+	private bool $cleaning_up = false;
 
 	/**
 	 * The raw pull request reference, used to show the retry command.
@@ -241,6 +269,19 @@ final class Poseidon_PR_Review extends Command {
 		}
 		$prompt .= "\n\n" . $this->terminal_only_override( $pr_data_dir );
 
+		$this->temp_dirs   = array( $scratch_dir, $work_dir );
+		$this->cleaning_up = false;
+
+		// A signal makes the command exit, and an exit skips the `finally` below.
+		register_shutdown_function(
+			function () use ( $errors ): void {
+				if ( array() !== $this->temp_dirs ) {
+					$errors->writeln( "\n<comment>Stopped. Removing the temporary folders, please wait...</comment>" );
+					$this->clean_up( $errors );
+				}
+			}
+		);
+
 		try {
 			$filesystem->mkdir( $scratch_dir, 0700 );
 
@@ -250,20 +291,19 @@ final class Poseidon_PR_Review extends Command {
 			} else {
 				$errors->writeln( "<comment>Cloning into a temporary directory:</comment> $work_dir" );
 				$clone = $this->gh_process( array( 'gh', 'repo', 'clone', "{$this->owner}/{$this->repo}", $work_dir, '--', '--depth=50' ) );
-				$clone->setTimeout( 300 );
-				$clone->run();
-				if ( ! $clone->isSuccessful() ) {
+				if ( ! $this->run_download( $clone, $errors ) ) {
 					$errors->writeln( '<error>Failed to clone the repository.</error>' );
 					$this->maybe_print_stderr( $errors, $clone );
 					return Command::FAILURE;
 				}
 
-				$checkout = $this->gh_process( array( 'gh', 'pr', 'checkout', $this->pr_number, '--detach' ), $work_dir );
+				// `gh pr checkout` fetches with no depth limit, and downloads the full history when the PR branch starts below the shallow clone.
+				$fetch    = $this->shallow_fetch_process( "refs/pull/{$this->pr_number}/head", $work_dir );
+				$checkout = new Process( array( 'git', 'checkout', '--quiet', '--detach', 'FETCH_HEAD' ), $work_dir );
 				$checkout->setTimeout( 300 );
-				$checkout->run();
-				if ( ! $checkout->isSuccessful() ) {
+				if ( ! $this->run_download( $fetch, $errors ) || 0 !== $checkout->run() ) {
 					$errors->writeln( '<error>Failed to check out the PR branch.</error>' );
-					$this->maybe_print_stderr( $errors, $checkout );
+					$this->maybe_print_stderr( $errors, $fetch->isSuccessful() ? $checkout : $fetch );
 					return Command::FAILURE;
 				}
 			}
@@ -321,8 +361,22 @@ final class Poseidon_PR_Review extends Command {
 
 			return Command::SUCCESS;
 		} finally {
-			$filesystem->remove( array( $scratch_dir, $work_dir ) );
+			$this->clean_up( $errors );
 		}
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	public function getSubscribedSignals(): array { // phpcs:ignore WordPress.NamingConventions.ValidFunctionName.MethodNameInvalid
+		return \function_exists( 'pcntl_signal' ) ? array( \SIGINT, \SIGTERM, \SIGHUP ) : array();
+	}
+
+	/**
+	 * {@inheritDoc}
+	 */
+	public function handleSignal( int $signal, int|false $previous_exit_code = 0 ): int|false { // phpcs:ignore WordPress.NamingConventions.ValidFunctionName.MethodNameInvalid, Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed
+		return $this->cleaning_up ? false : 128 + $signal;
 	}
 
 	// endregion
@@ -378,6 +432,115 @@ final class Poseidon_PR_Review extends Command {
 		}
 
 		return new Process( $command, $cwd, $env );
+	}
+
+	/**
+	 * Builds a `git fetch` of one ref from origin into the clone, with the same depth limit as the clone.
+	 *
+	 * @param   string $ref      The ref to fetch.
+	 * @param   string $work_dir The clone.
+	 *
+	 * @return  Process
+	 */
+	private function shallow_fetch_process( string $ref, string $work_dir ): Process {
+		return $this->gh_process( array( 'git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', 'fetch', '--quiet', '--depth=50', 'origin', $ref ), $work_dir );
+	}
+
+	/**
+	 * Runs a download, and stops it when it does not finish in time.
+	 *
+	 * @param   Process         $process The download.
+	 * @param   OutputInterface $errors  The message stream.
+	 *
+	 * @return  boolean
+	 */
+	private function run_download( Process $process, OutputInterface $errors ): bool {
+		$deadline       = time() + self::DOWNLOAD_TIMEOUT;
+		$this->download = $process;
+
+		$process->setTimeout( null );
+		$process->start();
+		while ( $process->isRunning() ) {
+			if ( time() >= $deadline ) {
+				$this->stop_process_tree( $process );
+				$errors->writeln( '<error>The download did not finish in ' . self::DOWNLOAD_TIMEOUT . ' seconds.</error>' );
+				break;
+			}
+			usleep( 100000 );
+		}
+		$this->download = null;
+
+		return $process->isSuccessful();
+	}
+
+	/**
+	 * Stops a process and the processes that it started, because `Process::stop()` leaves those running and they continue to write to the clone.
+	 *
+	 * @param   Process $process The process.
+	 *
+	 * @return  void
+	 */
+	private function stop_process_tree( Process $process ): void {
+		$pids  = array();
+		$queue = array_filter( array( $process->getPid() ) );
+		while ( array() !== $queue ) {
+			$children = new Process( array( 'pgrep', '-P', (string) array_shift( $queue ) ) );
+			$children->run();
+			foreach ( array_filter( explode( "\n", $children->getOutput() ) ) as $pid ) {
+				$pids[]  = (int) $pid;
+				$queue[] = (int) $pid;
+			}
+		}
+
+		$process->stop( 0 );
+		foreach ( $pids as $pid ) {
+			posix_kill( $pid, \SIGTERM );
+		}
+	}
+
+	/**
+	 * Removes the temporary directories of the run, and tells the user when one stays on the disk.
+	 *
+	 * @param   OutputInterface $errors The message stream.
+	 *
+	 * @return  void
+	 */
+	private function clean_up( OutputInterface $errors ): void {
+		$dirs              = $this->temp_dirs;
+		$this->temp_dirs   = array();
+		$this->cleaning_up = true;
+
+		if ( null !== $this->download ) {
+			$this->stop_process_tree( $this->download );
+			$this->download = null;
+		}
+
+		$filesystem = new Filesystem();
+		foreach ( $dirs as $dir ) {
+			try {
+				$filesystem->remove( $dir );
+			} catch ( IOException ) {
+				continue;
+			}
+		}
+
+		clearstatcache();
+		$left = array_values( array_filter( $dirs, 'is_dir' ) );
+		if ( array() === $left ) {
+			return;
+		}
+
+		$this->render_problem(
+			new Review_Problem(
+				'The CLI could not remove a temporary folder',
+				'The folder can contain a clone of the repository, and a clone of a large repository uses many gigabytes. The folder stays on the disk until you delete it.',
+				array( array( 'Delete the folder:', array_map( fn( string $dir ) => 'rm -rf ' . escapeshellarg( $dir ), $left ) ) ),
+				"The Poseidon review could not remove a temporary folder. Stop each `git` process that still runs in the folder, then delete the folder. Tell me how much disk space you recovered. Do not run the review.\n\n" . implode( "\n", $left ),
+				$left,
+				false
+			),
+			$errors
+		);
 	}
 
 	/**
@@ -742,9 +905,8 @@ final class Poseidon_PR_Review extends Command {
 	 * @return  boolean
 	 */
 	private function build_diff_from_clone( string $work_dir, string $diff_path, OutputInterface $errors ): bool {
-		$fetch = $this->gh_process( array( 'git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', 'fetch', '--quiet', '--depth=50', 'origin', "refs/pull/{$this->pr_number}/merge" ), $work_dir );
-		$fetch->setTimeout( 300 );
-		$fetch->run();
+		$fetch = $this->shallow_fetch_process( "refs/pull/{$this->pr_number}/merge", $work_dir );
+		$this->run_download( $fetch, $errors );
 		$this->maybe_print_stderr( $errors, $fetch );
 
 		// GitHub keeps the old merge commit when a PR gets a conflict, so the commit must contain the current PR head.
