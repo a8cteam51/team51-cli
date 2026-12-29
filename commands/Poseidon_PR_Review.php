@@ -258,12 +258,14 @@ final class Poseidon_PR_Review extends Command {
 					return Command::FAILURE;
 				}
 
-				$checkout = $this->gh_process( array( 'gh', 'pr', 'checkout', $this->pr_number, '--detach' ), $work_dir );
+				// `gh pr checkout` fetches with no depth limit, and downloads the full history when the PR branch starts below the shallow clone.
+				$fetch = $this->shallow_fetch_process( "refs/pull/{$this->pr_number}/head", $work_dir );
+				$fetch->run();
+				$checkout = new Process( array( 'git', 'checkout', '--quiet', '--detach', 'FETCH_HEAD' ), $work_dir );
 				$checkout->setTimeout( 300 );
-				$checkout->run();
-				if ( ! $checkout->isSuccessful() ) {
+				if ( ! $fetch->isSuccessful() || 0 !== $checkout->run() ) {
 					$errors->writeln( '<error>Failed to check out the PR branch.</error>' );
-					$this->maybe_print_stderr( $errors, $checkout );
+					$this->maybe_print_stderr( $errors, $fetch->isSuccessful() ? $checkout : $fetch );
 					return Command::FAILURE;
 				}
 			}
@@ -378,6 +380,21 @@ final class Poseidon_PR_Review extends Command {
 		}
 
 		return new Process( $command, $cwd, $env );
+	}
+
+	/**
+	 * Builds a `git fetch` of one ref from origin into the clone, with the same depth limit as the clone.
+	 *
+	 * @param   string $ref      The ref to fetch.
+	 * @param   string $work_dir The clone.
+	 *
+	 * @return  Process
+	 */
+	private function shallow_fetch_process( string $ref, string $work_dir ): Process {
+		$fetch = $this->gh_process( array( 'git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', 'fetch', '--quiet', '--depth=50', 'origin', $ref ), $work_dir );
+		$fetch->setTimeout( 300 );
+
+		return $fetch;
 	}
 
 	/**
@@ -742,8 +759,7 @@ final class Poseidon_PR_Review extends Command {
 	 * @return  boolean
 	 */
 	private function build_diff_from_clone( string $work_dir, string $diff_path, OutputInterface $errors ): bool {
-		$fetch = $this->gh_process( array( 'git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', 'fetch', '--quiet', '--depth=50', 'origin', "refs/pull/{$this->pr_number}/merge" ), $work_dir );
-		$fetch->setTimeout( 300 );
+		$fetch = $this->shallow_fetch_process( "refs/pull/{$this->pr_number}/merge", $work_dir );
 		$fetch->run();
 		$this->maybe_print_stderr( $errors, $fetch );
 
